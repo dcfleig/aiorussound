@@ -1268,6 +1268,65 @@ class RussoundRNETClient:
             )
         return names
 
+    async def set_custom_name(
+        self,
+        controller: int,
+        number: int,
+        name: str,
+        *,
+        update_keypads: bool = False,
+    ) -> None:
+        """Change custom name ``number`` (1-10) on a controller.
+
+        The 20-byte record is read first so the bytes after the name are
+        written back unchanged, and it is read again afterwards to confirm the
+        change. Keypads load custom names from the root controller at power-up;
+        with ``update_keypads`` the new name is also sent to every keypad now,
+        using the message layout from the "Reading RNET" tech tip (untested).
+
+        This changes the controller's configuration. RNET does not document
+        it; it mirrors the record layout a read-only probe found on CAM 6.6.
+        """
+        c = self._validate_controller(controller)
+        if not 1 <= number <= p.CUSTOM_NAME_COUNT:
+            raise ValueError(f"Custom name number must be 1–{p.CUSTOM_NAME_COUNT}")
+        encoded = name.encode("ascii")
+        if not 1 <= len(encoded) <= p.CUSTOM_NAME_LENGTH:
+            raise ValueError(
+                f"Custom name must be 1–{p.CUSTOM_NAME_LENGTH} ASCII characters"
+            )
+        path = (0x04, 0x03, 0x00, number - 1)
+        current = (await self._request(c, path)).data
+        record = p.custom_name_record(encoded, current)
+        await self._write(
+            p.encode(
+                p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+                self._sender(),
+                p.MSG_SET_DATA,
+                p.set_data_body(path, record),
+            )
+        )
+        written = p.parse_custom_name((await self._request(c, path)).data)
+        if written != name.strip():
+            raise RussoundError(
+                f"Controller {controller} kept custom name {number} as {written!r}"
+            )
+        if update_keypads:
+            await self._write(
+                p.encode(
+                    p.DeviceId(p.CONTROLLER_ALL_KEYPADS, 0x00, 0x00),
+                    self._sender(),
+                    p.MSG_SET_DATA,
+                    p.custom_name_keypad_body(number - 1, encoded),
+                )
+            )
+        names = self.custom_names.get(controller)
+        if names is not None:
+            names[number - 1] = written
+            await self._notify_state(
+                RNETUpdate(RNETUpdateKind.CUSTOM_NAMES, controller)
+            )
+
     def source_name(self, controller: int, source: int) -> str | None:
         """Name of a source, once the controller has shown it on a keypad.
 

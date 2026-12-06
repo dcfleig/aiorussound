@@ -901,3 +901,105 @@ async def test_source_names_from_live_capture(client: RussoundRNETClient) -> Non
         (1, 2): "AirTunes/BT",
         (1, 3): "Home Theater",
     }
+
+
+# --- configuration writes -------------------------------------------------------
+
+
+def test_custom_name_keypad_message_matches_spec() -> None:
+    """Custom name keypad message matches spec."""
+    packet = p.encode(
+        p.DeviceId(0x7F, 0, 0),
+        p.THIRD_PARTY_ID,
+        p.MSG_SET_DATA,
+        p.custom_name_keypad_body(0, b"My Favorite"),
+    )
+    # "Reading RNET" tech tip, section 6 field breakdown. (The hex line above
+    # that table is a copy of the display-text example and disagrees with it.)
+    assert packet[:-2] == h(
+        "F0 7F 00 00 00 00 70 00 03 04 01 00 04 04 03 00 00 00 00 01 00 0D 00 "
+        "4D 79 20 46 61 76 6F 72 69 74 65 00 00"
+    )
+    p.decode(packet)
+
+
+class FakeController:
+    """Answers custom name reads and applies custom name writes."""
+
+    def __init__(self, handler: FakeHandler, keep_old: bool = False) -> None:
+        self.handler = handler
+        self.keep_old = keep_old
+        self.records = {
+            n: name.encode().ljust(18, b"\x00") + h("84 66")
+            for n, name in enumerate(CUSTOM_NAMES_C1)
+        }
+
+    async def run(self) -> None:
+        seen = 0
+        while True:
+            await asyncio.sleep(0.002)
+            for raw in self.handler.sent[seen:]:
+                seen += 1
+                frame = p.decode(raw)
+                if frame.target != p.DeviceId(0, 0, 0x7F):
+                    continue
+                if frame.msg_type == p.MSG_REQUEST_DATA:
+                    path = tuple(frame.body[1 : 1 + frame.body[0]])
+                    self.handler.feed(data_reply(0, path, self.records[path[3]]))
+                elif frame.msg_type == p.MSG_SET_DATA and not self.keep_old:
+                    message = p.parse_data_message(frame.body)
+                    self.records[message.target_path[3]] = message.data
+
+
+@pytest.mark.asyncio
+async def test_set_custom_name(client: RussoundRNETClient) -> None:
+    """Set custom name."""
+    handler = handler_of(client)
+    controller = FakeController(handler)
+    task = asyncio.create_task(controller.run())
+    client.custom_names[1] = list(CUSTOM_NAMES_C1)
+    try:
+        await client.set_custom_name(1, 9, "Patio", update_keypads=True)
+    finally:
+        task.cancel()
+    # trailing bytes preserved, name NUL padded
+    assert controller.records[8] == b"Patio".ljust(18, b"\x00") + h("84 66")
+    assert client.custom_names[1][8] == "Patio"
+    write = next(
+        p.decode(raw)
+        for raw in handler.sent
+        if p.decode(raw).msg_type == 0x00
+        and p.decode(raw).target == p.DeviceId(0, 0, 0x7F)
+    )
+    assert write.body[:6] == h("04 04 03 00 08 00")
+    keypads = p.decode(handler.sent[-1])
+    assert keypads.target == p.DeviceId(0x7F, 0, 0)
+    assert p.parse_data_message(keypads.body).data == b"Patio".ljust(13, b"\x00")
+
+
+@pytest.mark.asyncio
+async def test_set_custom_name_detects_rejected_write(
+    client: RussoundRNETClient,
+) -> None:
+    """Set custom name detects rejected write."""
+    controller = FakeController(handler_of(client), keep_old=True)
+    task = asyncio.create_task(controller.run())
+    try:
+        with pytest.raises(RussoundError):
+            await client.set_custom_name(1, 9, "Patio")
+    finally:
+        task.cancel()
+
+
+@pytest.mark.parametrize(
+    ("number", "name"),
+    [(0, "x"), (11, "x"), (1, ""), (1, "Thirteen char"), (1, "Café")],
+)
+@pytest.mark.asyncio
+async def test_set_custom_name_validates(
+    client: RussoundRNETClient, number: int, name: str
+) -> None:
+    """Set custom name validates."""
+    with pytest.raises((ValueError, UnicodeEncodeError)):
+        await client.set_custom_name(1, number, name)
+    assert handler_of(client).sent == []

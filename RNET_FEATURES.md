@@ -4,7 +4,7 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-config** (6 of 8).
+This branch: **rnet-config-write** (7 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
@@ -13,8 +13,8 @@ This branch: **rnet-config** (6 of 8).
 | 3 | `rnet-events` | events and live state |
 | 4 | `rnet-display-text` | keypad display text, background color |
 | 5 | `rnet-tuner` | internal tuner |
-| 6 | `rnet-config` (this branch) | read configuration, discovery |
-| 7 | `rnet-config-write` | write custom names |
+| 6 | `rnet-config` | read configuration, discovery |
+| 7 | `rnet-config-write` (this branch) | write custom names |
 | 8 | `rnet-satellite` | satellite tuners |
 
 ## Connection and protocol
@@ -104,7 +104,7 @@ This branch: **rnet-config** (6 of 8).
 - [x] `source_name(controller, source)` / `source_names`: learned from keypad display updates _(rnet-config)_
 - [x] `discover()` -> `RNETDiscovery` (controllers and zones that answer, known tuners); watches the zones _(rnet-config)_
 - [x] `tuners`: sources seen sending station text or named Tuner/Satellite _(rnet-config)_
-- [ ] `set_custom_name(controller, number, name, update_keypads=False)` (verified live) _(rnet-config-write)_
+- [x] `set_custom_name(controller, number, name, update_keypads=False)` (verified live) _(rnet-config-write)_
 - [ ] `update_keypads=True` verified on hardware
 - [ ] Read a source's name without waiting for a zone to select it (location not found)
 - [ ] Assign which name a source uses (location not found)

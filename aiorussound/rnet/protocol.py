@@ -138,6 +138,9 @@ SOURCE_NAMES = (
 )
 CUSTOM_NAME_BASE = 73
 CUSTOM_NAME_COUNT = 10
+CUSTOM_NAME_LENGTH = 12
+CUSTOM_NAME_RECORD_LENGTH = 20
+CUSTOM_NAME_TEXT_LENGTH = 18
 
 
 class DeviceId(NamedTuple):
@@ -459,3 +462,44 @@ def parse_rendered_display(body: bytes) -> RenderedDisplay:
 def parse_custom_name(data: bytes) -> str:
     """Decode a custom name: ASCII up to the first NUL (later bytes are stale)."""
     return data.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+
+
+def custom_name_record(name: bytes, current: bytes) -> list[int]:
+    """Build a 20-byte custom name record, keeping the current trailing bytes.
+
+    Records read from a CAM 6.6 hold up to 18 bytes of NUL-padded text followed
+    by two bytes of unknown meaning; those are written back as they were.
+    """
+    if len(current) != CUSTOM_NAME_RECORD_LENGTH:
+        raise RNETProtocolError(
+            f"Unexpected custom name record length {len(current)}: {current.hex(' ')}"
+        )
+    text = name[:CUSTOM_NAME_LENGTH].ljust(CUSTOM_NAME_TEXT_LENGTH, b"\x00")
+    return [*text, *current[CUSTOM_NAME_TEXT_LENGTH:]]
+
+
+def custom_name_keypad_body(index: int, name: bytes) -> list[int]:
+    """Body of the custom name message a root controller sends to all keypads.
+
+    From the "Reading RNET" tech tip, section 6: target path 4.1.n, source
+    path 4.3.0.n, 13 bytes of NUL-padded text.
+    """
+    text = list(name[:CUSTOM_NAME_LENGTH].ljust(CUSTOM_NAME_LENGTH + 1, b"\x00"))
+    return [
+        0x03,
+        0x04,
+        0x01,
+        index,
+        0x04,
+        0x04,
+        0x03,
+        0x00,
+        index,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        len(text),
+        0x00,
+        *text,
+    ]
