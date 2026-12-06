@@ -15,8 +15,9 @@ import pytest_asyncio
 
 from aiorussound import RussoundError
 from aiorussound.connection import RussoundConnectionHandler
-from aiorussound.rnet import RNETTimeoutError, RussoundRNETClient
+from aiorussound.rnet import PartyMode, RNETTimeoutError, RussoundRNETClient
 from aiorussound.rnet import protocol as p
+from aiorussound.rnet.client import KEYPAD_PLAY
 
 
 def h(text: str) -> bytes:
@@ -340,3 +341,98 @@ async def test_rejects_bad_addresses(
     """Rejects bad addresses."""
     with pytest.raises(ValueError):
         await client.set_zone_power(controller, zone, True)
+
+
+# --- zone commands ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_keypad_events_match_spec(client: RussoundRNETClient) -> None:
+    """Keypad events match spec."""
+    handler = handler_of(client)
+    await client.volume_up(1, 1)
+    await client.volume_down(1, 1)
+    await client.send_keypad_event(1, 2, KEYPAD_PLAY)
+    # spec 6.1 examples: zone 1 volume up, zone 2 play
+    assert handler.sent[0] == h(
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 7F 00 00 00 00 00 01 7B F7"
+    )
+    # Volume Down is 0x80, so it must be escaped as F1 7F
+    assert handler.sent[1][:-2] == h(
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 F1 7F 00 00 00 00 00 01"
+    )
+    assert handler.sent[2] == h(
+        "F0 00 00 7F 00 01 70 05 02 02 00 00 73 00 00 00 00 00 01 70 F7"
+    )
+
+
+@pytest.mark.asyncio
+async def test_remote_key_matches_spec(client: RussoundRNETClient) -> None:
+    """Remote key matches spec."""
+    handler = handler_of(client)
+    await client.send_remote_key(1, 1, 0x20)  # Menu
+    # spec 6.2 example: zone 1 menu
+    assert handler.sent[0] == h(
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 F1 40 00 00 00 20 00 01 4E F7"
+    )
+
+
+@pytest.mark.asyncio
+async def test_all_zones_power(client: RussoundRNETClient) -> None:
+    """All zones power."""
+    handler = handler_of(client)
+    await client.set_all_zones_power(True)
+    # spec 8.1.3 layout: target all controllers, event 0xDD, byte 16 = on
+    assert handler.sent[0][:-2] == h(
+        "F0 7E 00 7F 00 00 70 05 02 02 00 00 F1 22 00 01 00 00 00 01"
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "param", "raw"),
+    [
+        ("set_bass", -10, 0x00, 0x00),
+        ("set_bass", 0, 0x00, 0x0A),
+        ("set_treble", 10, 0x01, 0x14),
+        ("set_loudness", True, 0x02, 0x01),
+        ("set_balance", -3, 0x03, 0x07),
+        ("set_turn_on_volume", 25, 0x04, 0x19),
+        ("set_do_not_disturb", True, 0x06, 0x01),
+        ("set_party_mode", PartyMode.MASTER, 0x07, 0x02),
+        ("set_party_mode", "on", 0x07, 0x01),
+    ],
+)
+@pytest.mark.asyncio
+async def test_set_data_commands_match_spec(
+    client: RussoundRNETClient, method: str, value: object, param: int, raw: int
+) -> None:
+    """Set data commands match spec."""
+    handler = handler_of(client)
+    await getattr(client, method)(2, 3, value)
+    # spec 8.4.2-8.11.2 layout: F0 cc 00 7F 00 00 70 00 05 02 00 zz 00 pp
+    # 00 00 00 01 00 01 00 ## xx F7
+    expected = h("F0 01 00 7F 00 00 70 00 05 02 00 02 00") + bytes(
+        [param, 0, 0, 0, 1, 0, 1, 0, raw]
+    )
+    assert handler.sent[0][:-2] == expected
+    p.decode(handler.sent[0])
+
+
+@pytest.mark.parametrize(
+    ("method", "value"),
+    [
+        ("set_bass", 11),
+        ("set_treble", -11),
+        ("set_balance", 20),
+        ("set_turn_on_volume", 51),
+        ("set_party_mode", "loud"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_set_data_commands_validate(
+    client: RussoundRNETClient, method: str, value: object
+) -> None:
+    """Set data commands validate."""
+    with pytest.raises(ValueError):
+        await getattr(client, method)(1, 1, value)
+    assert handler_of(client).sent == []

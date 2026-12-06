@@ -4,12 +4,12 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-harden** (1 of 8).
+This branch: **rnet-zone-commands** (2 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
-| 1 | `rnet-harden` (this branch) | framing, acks, request handling |
-| 2 | `rnet-zone-commands` | remaining zone commands, mute |
+| 1 | `rnet-harden` | framing, acks, request handling |
+| 2 | `rnet-zone-commands` (this branch) | remaining zone commands, mute |
 | 3 | `rnet-events` | events and live state |
 | 4 | `rnet-display-text` | keypad display text, background color |
 | 5 | `rnet-tuner` | internal tuner |
@@ -34,20 +34,20 @@ This branch: **rnet-harden** (1 of 8).
 - [x] `set_volume(controller, zone, volume)` (0-50) _(rnet-harden)_
 - [x] `select_source(controller, zone, source)` _(rnet-harden)_
 - [x] `toggle_mute(controller, zone)` _(rnet-harden)_
-- [ ] `set_all_zones_power(power)` _(rnet-zone-commands)_
-- [ ] `volume_up(controller, zone)` / `volume_down(controller, zone)` _(rnet-zone-commands)_
-- [ ] `set_bass` / `set_treble` / `set_balance` (-10..+10) _(rnet-zone-commands)_
-- [ ] `set_loudness(controller, zone, on)` _(rnet-zone-commands)_
-- [ ] `set_turn_on_volume(controller, zone, volume)` _(rnet-zone-commands)_
-- [ ] `set_do_not_disturb(controller, zone, on)` _(rnet-zone-commands)_
-- [ ] `set_party_mode(controller, zone, PartyMode)` _(rnet-zone-commands)_
-- [ ] `send_keypad_event(controller, zone, key)` (`KEYPAD_*` codes) _(rnet-zone-commands)_
-- [ ] `send_remote_key(controller, zone, key)` (IR remote key codes) _(rnet-zone-commands)_
-- [ ] `bass_up` / `bass_down`, `treble_up` / `treble_down`, `balance_left` / `balance_right`, `turn_on_volume_up` / `turn_on_volume_down` (Plus/Minus step events) _(rnet-zone-commands)_
-- [ ] `toggle_loudness`, `toggle_do_not_disturb`, `toggle_power` _(rnet-zone-commands)_
-- [ ] `next_source` / `previous_source` (reads the current source, wraps around) _(rnet-zone-commands)_
-- [ ] `set_mute(controller, zone, mute)`, `is_muted()`, `muted` (assumed state, since RNET cannot report mute) _(rnet-zone-commands)_
-- [ ] `set_mute_all(mute, zones)` _(rnet-zone-commands)_
+- [x] `set_all_zones_power(power)` _(rnet-zone-commands)_
+- [x] `volume_up(controller, zone)` / `volume_down(controller, zone)` _(rnet-zone-commands)_
+- [x] `set_bass` / `set_treble` / `set_balance` (-10..+10) _(rnet-zone-commands)_
+- [x] `set_loudness(controller, zone, on)` _(rnet-zone-commands)_
+- [x] `set_turn_on_volume(controller, zone, volume)` _(rnet-zone-commands)_
+- [x] `set_do_not_disturb(controller, zone, on)` _(rnet-zone-commands)_
+- [x] `set_party_mode(controller, zone, PartyMode)` _(rnet-zone-commands)_
+- [x] `send_keypad_event(controller, zone, key)` (`KEYPAD_*` codes) _(rnet-zone-commands)_
+- [x] `send_remote_key(controller, zone, key)` (IR remote key codes) _(rnet-zone-commands)_
+- [x] `bass_up` / `bass_down`, `treble_up` / `treble_down`, `balance_left` / `balance_right`, `turn_on_volume_up` / `turn_on_volume_down` (Plus/Minus step events) _(rnet-zone-commands)_
+- [x] `toggle_loudness`, `toggle_do_not_disturb`, `toggle_power` _(rnet-zone-commands)_
+- [x] `next_source` / `previous_source` (reads the current source, wraps around) _(rnet-zone-commands)_
+- [x] `set_mute(controller, zone, mute)`, `is_muted()`, `muted` (assumed state, since RNET cannot report mute) _(rnet-zone-commands)_
+- [x] `set_mute_all(mute, zones)` _(rnet-zone-commands)_
 - [ ] Read mute state (RNET does not report it)
 - [ ] Single-value reads (get volume, bass, ... one at a time)
 

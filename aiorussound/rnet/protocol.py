@@ -44,6 +44,7 @@ KEYPAD_SOURCE_BROADCAST = 0x79
 KEYPAD_THIRD_PARTY = 0x70
 
 # Event IDs used by the client (sections 5, 6.2 and 8).
+EVENT_ALL_ON_OFF = 0xDD
 EVENT_ZONE_ON_OFF = 0xDC
 EVENT_SET_VOLUME = 0xDE
 EVENT_SELECT_SOURCE = 0xC1
@@ -242,3 +243,21 @@ def request_body(path: Iterable[int]) -> list[int]:
     """Build a Request Data message body."""
     target = list(path)
     return [len(target), *target, 0x00, 0x00]
+
+
+def set_data_body(path: Iterable[int], data: Iterable[int]) -> list[int]:
+    """Build a single-packet Set Data message body."""
+    target = list(path)
+    payload = list(data)
+    return [
+        len(target),
+        *target,
+        0x00,  # no source path
+        0x00,
+        0x00,  # packet number
+        0x01,
+        0x00,  # packet count
+        len(payload) & 0xFF,
+        len(payload) >> 8,
+        *payload,
+    ]

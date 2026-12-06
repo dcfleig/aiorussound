@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 @dataclass
@@ -86,3 +87,11 @@ class RNETZoneInfo:
     def do_not_disturb(self) -> bool:
         """Get status of DnD for the zone."""
         return self.do_not_disturb_raw == 0x01
+
+
+class PartyMode(StrEnum):
+    """Party mode settings."""
+
+    OFF = "off"
+    ON = "on"
+    MASTER = "master"
