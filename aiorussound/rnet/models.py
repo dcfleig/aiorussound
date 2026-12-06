@@ -1,30 +1,33 @@
 """Models for Russound RNET devices."""
 
-import asyncio
+from __future__ import annotations
+
 from dataclasses import dataclass
-
-
-@dataclass(slots=True)
-class RNETQueuedRequest:
-    payload: bytes
-    expect_response: bool
-    future: asyncio.Future[bytes | None]
-    response_signature: bytes | None = None
+from enum import StrEnum
 
 
 @dataclass
 class RNETZoneInfo:
-    power_raw: int  # byte 21
-    source_raw: int  # byte 22 (source - 1)
-    volume_raw: int  # byte 23 (0x00..0x32 => 0..100 displayed in steps of 2)
-    bass_raw: int  # byte 24 (0x00..0x14 => -10..+10)
-    treble_raw: int  # byte 25 (0x00..0x14 => -10..+10)
-    loudness_raw: int  # byte 26
-    balance_raw: int  # byte 27 (0x00..0x14 => left..center..right)
-    system_on_raw: int  # byte 28
-    shared_source_raw: int  # byte 29
-    party_mode_raw: int  # byte 30
-    do_not_disturb_raw: int  # byte 31
+    """Zone state as returned by the "Get All Zone Info" request (section 8.12)."""
+
+    power_raw: int
+    source_raw: int  # source - 1
+    volume_raw: int  # 0x00..0x32 => 0..100 displayed in steps of 2
+    bass_raw: int  # 0x00..0x14 => -10..+10
+    treble_raw: int  # 0x00..0x14 => -10..+10
+    loudness_raw: int
+    balance_raw: int  # 0x00..0x14 => left..center..right
+    system_on_raw: int
+    shared_source_raw: int
+    party_mode_raw: int
+    do_not_disturb_raw: int
+
+    @classmethod
+    def from_data(cls, data: bytes) -> RNETZoneInfo:
+        """Build from the 11+ data bytes of a Get All Zone Info reply."""
+        if len(data) < 11:
+            raise ValueError(f"Zone info payload too short: {data.hex(' ')}")
+        return cls(*data[:11])
 
     @property
     def power(self) -> bool:
@@ -38,7 +41,7 @@ class RNETZoneInfo:
 
     @property
     def volume(self) -> int:
-        """Displayed volume: 0..50."""
+        """Volume as sent over RNET: 0..50 (keypads display twice this)."""
         return self.volume_raw
 
     @property
@@ -53,6 +56,7 @@ class RNETZoneInfo:
 
     @property
     def loudness(self) -> bool:
+        """Loudness on/off."""
         return self.loudness_raw == 0x01
 
     @property
@@ -62,16 +66,17 @@ class RNETZoneInfo:
 
     @property
     def system_on(self) -> bool:
-        """Get status of system on."""
+        """True when any zone in the system is on."""
         return self.system_on_raw == 0x01
 
     @property
     def shared_source(self) -> bool:
-        """Get the shared source status"""
+        """True when this zone's source is shared with another zone."""
         return self.shared_source_raw == 0x01
 
     @property
     def party_mode(self) -> str:
+        """Party mode state: off, on or master."""
         return {
             0x00: "off",
             0x01: "on",
@@ -82,3 +87,39 @@ class RNETZoneInfo:
     def do_not_disturb(self) -> bool:
         """Get status of DnD for the zone."""
         return self.do_not_disturb_raw == 0x01
+
+
+class RNETUpdateKind(StrEnum):
+    """What changed in an :class:`RNETUpdate`."""
+
+    ZONE = "zone"
+    SOURCE_TEXT = "source_text"
+    CONNECTION = "connection"
+
+
+@dataclass(frozen=True, slots=True)
+class RNETUpdate:
+    """A state change notification.
+
+    ``controller`` and ``index`` are 1-based. ``index`` is the zone for
+    ``ZONE`` updates and the source for ``SOURCE_TEXT`` updates.
+    """
+
+    kind: RNETUpdateKind
+    controller: int = 0
+    index: int = 0
+
+
+class PartyMode(StrEnum):
+    """Party mode settings."""
+
+    OFF = "off"
+    ON = "on"
+    MASTER = "master"
+
+
+class TunerBand(StrEnum):
+    """AM/FM band."""
+
+    AM = "am"
+    FM = "fm"

@@ -76,6 +76,35 @@ The built-in ethernet port on the Russound device natively support the RIO proto
 
 The RS232 port must be configured to use the RIO protocol instead of the RNET protocol for the library to function properly. This can be configured using the SCS-C5 configuration tool or the controller's Web GUI.
 
+### RNET (CAM 6.6, CAV 6.6, CAA66, CAS44)
+
+RNET controllers only speak RNET over RS-232 (19200 8N1). Connect the serial
+port of one controller directly (`RussoundSerialConnectionHandler`) or through
+a network-to-serial bridge (`RussoundTcpConnectionHandler`). Linked controllers
+share the RNET bus, so one connection reaches all of them.
+
+```python
+from aiorussound import RussoundTcpConnectionHandler
+from aiorussound.rnet import RussoundRNETClient
+
+client = RussoundRNETClient(RussoundTcpConnectionHandler("192.0.2.10", 2000))
+client.register_state_update_callback(print)
+await client.connect()
+client.watch_zones([(1, z) for z in range(1, 7)] + [(2, z) for z in range(1, 7)])
+await client.refresh_all()
+await client.start_polling(30)  # safety net; bus traffic triggers refreshes too
+
+await client.set_zone_power(2, 3, True)  # controller 2, zone 3
+await client.set_volume(2, 3, 20)        # 0-50 (keypads show 0-100)
+await client.tuner_tune_frequency(1, "101.7")  # CAM6.6T internal tuner
+print(client.zones[(2, 3)], client.source_text.get((1, 1)))
+```
+
+The client acknowledges every controller reply, decodes `0xF1` escapes,
+validates checksums, and keeps the latest tuner text per source. RNET has no
+way to read mute state, so `toggle_mute` is fire-and-forget.
+`examples/rnet.py HOST PORT` is a read-only smoke test for a live system.
+
 ## Acknowledgements
 This is the continuation of the `russound_rio` package. This wouldn't be possible without the excellent work from [@wickerwaka](https://github.com/wickerwaka) and [@chphilli](https://github.com/chphilli).
 

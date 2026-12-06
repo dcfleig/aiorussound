@@ -1,50 +1,194 @@
-"""Asynchronous Python client for Russound RNET."""
+"""Asynchronous Python client for Russound RNET.
+
+Covers the RNET controllers (CAM 6.6, CAV 6.6, CAA66, CAS44) including linked
+multi-controller systems and the internal AM/FM tuner of a CAM6.6T.
+
+Controller, zone and source numbers in this API are 1-based. The client keeps
+a background reader running that:
+
+* decodes and checksums every packet on the bus,
+* acknowledges each Set Data reply addressed to us (otherwise the controller
+  re-sends it and stalls the bus for ~2.5 seconds),
+* answers pending requests,
+* watches bus traffic (keypad presses, controller display updates) and
+  refreshes the affected zones, and
+* records source text broadcast by tuners (e.g. "99.1 MHz FM").
+"""
+
+from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
+from collections.abc import Awaitable, Callable, Iterable
 
-from aiorussound import RussoundError
 from aiorussound.connection import RussoundConnectionHandler
-from aiorussound.const import RNET_TIMEOUT
-from aiorussound.rnet.models import RNETQueuedRequest, RNETZoneInfo
-from aiorussound.util import hex_dump, calculate_checksum, build_packet
+from aiorussound.exceptions import RussoundError
+from aiorussound.rnet import protocol as p
+from aiorussound.rnet.models import (
+    PartyMode,
+    RNETUpdate,
+    RNETUpdateKind,
+    RNETZoneInfo,
+    TunerBand,
+)
+from aiorussound.util import hex_dump
 
 _LOGGER = logging.getLogger(__package__)
 
+DEFAULT_REQUEST_TIMEOUT = 1.0
+DEFAULT_SEND_INTERVAL = 0.1
+DEFAULT_REFRESH_DELAY = 0.5
+MAX_CONTROLLERS = 6
+MAX_ZONES = 8
+MAX_SOURCES = 8
+
+# Keypad events (section 6.1).
+KEYPAD_SETUP = 0x64
+KEYPAD_PREVIOUS = 0x67
+KEYPAD_NEXT = 0x68
+KEYPAD_PLUS = 0x69
+KEYPAD_MINUS = 0x6A
+KEYPAD_SOURCE = 0x6B
+KEYPAD_POWER = 0x6C
+KEYPAD_STOP = 0x6D
+KEYPAD_PAUSE = 0x6E
+KEYPAD_FAVORITE_1 = 0x6F
+KEYPAD_FAVORITE_2 = 0x70
+KEYPAD_PLAY = 0x73
+KEYPAD_VOLUME_UP = 0x7F
+KEYPAD_VOLUME_DOWN = 0x80
+
+# Remote control key codes (section 6.2).
+REMOTE_MUTE = 0x0D
+
+# Tuner event IDs (RNET Dual Tuner protocol; shared by the CAM6.6T tuner).
+TUNER_DIGITS = {
+    "0": 0x0A,
+    "1": 0x01,
+    "2": 0x02,
+    "3": 0x03,
+    "4": 0x04,
+    "5": 0x05,
+    "6": 0x06,
+    "7": 0x07,
+    "8": 0x08,
+    "9": 0x09,
+}
+TUNER_PRESET_UP = 0x0E
+TUNER_PRESET_DOWN = 0x0F
+TUNER_DIRECT_BANK = 0x15
+TUNER_DIRECT_PRESET = 0x16
+TUNER_DIRECT_TUNE = 0x17
+TUNER_AM_FM_TOGGLE = 0x1A
+TUNER_SEEK = 0x1B
+TUNER_BANK_UP = 0x29
+TUNER_BANK_DOWN = 0x2A
+TUNER_TUNE_UP = 0x2F
+TUNER_TUNE_DOWN = 0x30
+TUNER_POWER_ON = 0x3A
+TUNER_POWER_OFF = 0x3B
+TUNER_SAVE_PRESET_1 = 0x3C
+TUNER_SCAN = 0x46
+TUNER_FM = 0x49
+TUNER_AM = 0x4A
+
+# Zone parameter numbers used in Set/Request Data paths (section 8).
+PARAM_BASS = 0x00
+PARAM_TREBLE = 0x01
+PARAM_LOUDNESS = 0x02
+PARAM_BALANCE = 0x03
+PARAM_TURN_ON_VOLUME = 0x04
+PARAM_BACKGROUND_COLOR = 0x05
+PARAM_DO_NOT_DISTURB = 0x06
+PARAM_PARTY_MODE = 0x07
+
+StateCallback = Callable[[RNETUpdate], Awaitable[None] | None]
+FrameCallback = Callable[[p.RNETFrame], None]
+
+
+class RNETTimeoutError(RussoundError, TimeoutError):
+    """The controller did not answer a request in time."""
+
 
 class RussoundRNETClient:
-    """Manages the RNET connection to a Russound device."""
+    """Manages the RNET connection to one or more linked Russound controllers."""
 
     def __init__(
         self,
         connection_handler: RussoundConnectionHandler,
         mca_compatibility: bool = False,
+        *,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        send_interval: float = DEFAULT_SEND_INTERVAL,
+        refresh_delay: float = DEFAULT_REFRESH_DELAY,
     ) -> None:
-        """Initialize the Russound object using the event loop and connection_handler provided."""
+        """Initialize the client with a TCP or serial connection handler."""
         self.connection_handler = connection_handler
-        self._queue: asyncio.Queue[RNETQueuedRequest] = asyncio.Queue()
-        self._consumer_task: asyncio.Task[None] | None = None
         self.mca_compatibility = mca_compatibility
+        self.request_timeout = request_timeout
+        self.send_interval = send_interval
+        self.refresh_delay = refresh_delay
 
-    async def connect(self) -> None:
-        """Connect to the Russound RNET device."""
+        # Cached state, keyed by 1-based (controller, zone) / (controller, source).
+        self.zones: dict[tuple[int, int], RNETZoneInfo] = {}
+        self.source_text: dict[tuple[int, int], str] = {}
+        self.source_fields: dict[tuple[int, int], dict[int, str]] = {}
+
+        self._watched: set[tuple[int, int]] = set()
+        self._callbacks: list[StateCallback] = []
+        self._frame_listeners: list[FrameCallback] = []
+        self._pending: dict[
+            tuple[int, tuple[int, ...]], asyncio.Future[p.DataMessage]
+        ] = {}
+        self._send_lock = asyncio.Lock()
+        self._request_lock = asyncio.Lock()
+        self._last_send = 0.0
+        self._reader_task: asyncio.Task[None] | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+        self._refresh_timers: dict[tuple[int, int], asyncio.TimerHandle] = {}
+        self._background: set[asyncio.Task[None]] = set()
+
+    # ------------------------------------------------------------------
+    # Connection
+    # ------------------------------------------------------------------
+
+    async def connect(self, announce: bool = True) -> None:
+        """Connect and start the background reader.
+
+        When ``announce`` is set, a Device Restart event is sent so the
+        controller knows a third-party device joined (spec section 2 and 5).
+        """
         if self.is_connected:
             return
         await self.disconnect()
         await self.connection_handler.connect()
-        # TODO: Probe device
-        self._consumer_task = asyncio.create_task(
-            self._consumer_handler(), name="rnet_consumer_handler"
-        )
+        self._reader_task = asyncio.create_task(self._reader_loop(), name="rnet_reader")
+        if announce:
+            await self._send_event(
+                p.DeviceId(0x00, 0x00, p.KEYPAD_CONTROLLER),
+                0x00,
+                path=(0x02, 0x00),
+                event_id=p.EVENT_DEVICE_RESTART,
+                timestamp=0x0003,
+                data=0x0035,
+            )
 
     async def disconnect(self) -> None:
         """Disconnect from the RNET device."""
-        if self._consumer_task is not None:
-            self._consumer_task.cancel()
+        await self.stop_polling()
+        for timer in self._refresh_timers.values():
+            timer.cancel()
+        self._refresh_timers.clear()
+        for task in list(self._background):
+            task.cancel()
+        if self._reader_task is not None:
+            self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._consumer_task
-            self._consumer_task = None
+                await self._reader_task
+            self._reader_task = None
+        self._fail_pending(RussoundError("RNET connection closed"))
 
         if self.connection_handler.writer is not None:
             self.connection_handler.writer.close()
@@ -60,350 +204,603 @@ class RussoundRNETClient:
             self.connection_handler.reader is not None
             and self.connection_handler.writer is not None
             and not self.connection_handler.writer.is_closing()
-            and self._consumer_task is not None
-            and not self._consumer_task.done()
+            and self._reader_task is not None
+            and not self._reader_task.done()
         )
 
-    async def _send_fire_and_forget(self, payload: bytes) -> None:
-        """Send a packet that does not expect a response."""
+    # ------------------------------------------------------------------
+    # Callbacks and state tracking
+    # ------------------------------------------------------------------
+
+    def register_state_update_callback(
+        self, callback: StateCallback
+    ) -> Callable[[], None]:
+        """Register a callback for state changes. Returns an unsubscribe function."""
+        self._callbacks.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._callbacks.remove(callback)
+
+        return _remove
+
+    def add_frame_listener(self, listener: FrameCallback) -> Callable[[], None]:
+        """Receive every decoded frame on the bus (for debugging/tracing)."""
+        self._frame_listeners.append(listener)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._frame_listeners.remove(listener)
+
+        return _remove
+
+    def watch_zones(self, zones: Iterable[tuple[int, int]]) -> None:
+        """Track these 1-based (controller, zone) pairs.
+
+        Watched zones are refreshed by :meth:`refresh_all`, by polling and
+        whenever bus traffic shows they changed.
+        """
+        for controller, zone in zones:
+            self._validate_controller_zone(controller, zone)
+            self._watched.add((controller, zone))
+
+    @property
+    def watched_zones(self) -> list[tuple[int, int]]:
+        """Watched zones in sorted order."""
+        return sorted(self._watched)
+
+    async def refresh_zone(self, controller: int, zone: int) -> RNETZoneInfo:
+        """Fetch a zone's state, cache it and notify callbacks."""
+        return await self.get_all_zone_info(controller, zone)
+
+    async def refresh_all(self) -> None:
+        """Refresh every watched zone."""
+        for controller, zone in self.watched_zones:
+            await self.refresh_zone(controller, zone)
+
+    async def start_polling(self, interval: float = 30.0) -> None:
+        """Refresh all watched zones periodically as a safety net."""
+        await self.stop_polling()
+        self._poll_task = asyncio.create_task(
+            self._poll_loop(interval), name="rnet_poll"
+        )
+
+    async def stop_polling(self) -> None:
+        """Stop periodic polling."""
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poll_task
+            self._poll_task = None
+
+    async def _poll_loop(self, interval: float) -> None:
+        while True:
+            for controller, zone in self.watched_zones:
+                try:
+                    await self.refresh_zone(controller, zone)
+                except RussoundError as err:
+                    _LOGGER.debug(
+                        "Polling controller %s zone %s failed: %s",
+                        controller,
+                        zone,
+                        err,
+                    )
+            await asyncio.sleep(interval)
+
+    def _schedule_refresh(self, controller: int, zone: int) -> None:
+        """Refresh a zone shortly, collapsing bursts of activity into one request."""
+        key = (controller, zone)
+        if key not in self._watched and key not in self.zones:
+            return
+        if (timer := self._refresh_timers.pop(key, None)) is not None:
+            timer.cancel()
         loop = asyncio.get_running_loop()
-        future: asyncio.Future[bytes | None] = loop.create_future()
-
-        request = RNETQueuedRequest(
-            payload=payload, expect_response=False, future=future
-        )
-        await self._queue.put(request)
-        await future
-
-    async def _send_with_response(
-        self,
-        payload: bytes,
-        response_signature: bytes,
-    ) -> bytes:
-        """Send a packet and return the raw response bytes."""
-        loop = asyncio.get_running_loop()
-
-        future: asyncio.Future[bytes | None] = loop.create_future()
-
-        request = RNETQueuedRequest(
-            payload=payload,
-            expect_response=True,
-            future=future,
-            response_signature=response_signature,
+        self._refresh_timers[key] = loop.call_later(
+            self.refresh_delay, self._start_refresh, key
         )
 
-        await self._queue.put(request)
-        response = await future
+    def _start_refresh(self, key: tuple[int, int]) -> None:
+        self._refresh_timers.pop(key, None)
+        task = asyncio.create_task(self._safe_refresh(*key))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
-        if response is None:
-            raise RuntimeError("Expected RNET response but got None")
+    async def _safe_refresh(self, controller: int, zone: int) -> None:
+        try:
+            await self.refresh_zone(controller, zone)
+        except RussoundError as err:
+            _LOGGER.debug(
+                "Refreshing controller %s zone %s failed: %s", controller, zone, err
+            )
 
-        return response
+    async def _notify(self, update: RNETUpdate) -> None:
+        for callback in list(self._callbacks):
+            try:
+                result = callback(update)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                _LOGGER.exception("RNET state callback failed")
 
-    async def _consumer_handler(self) -> None:
-        """Process queued RNET requests serially."""
+    # ------------------------------------------------------------------
+    # Reading
+    # ------------------------------------------------------------------
+
+    async def _reader_loop(self) -> None:
+        reader = self.connection_handler.reader
+        if reader is None:
+            raise RussoundError("RNET reader is not connected")
+        frames = p.FrameReader()
         try:
             while True:
-                request = await self._queue.get()
-
-                try:
-                    if self.connection_handler.writer is None:
-                        raise RuntimeError("RNET writer is not connected")
-
-                    _LOGGER.debug("RNET send: %s", hex_dump(request.payload))
-                    await self.connection_handler.write(request.payload)
-
-                    await asyncio.sleep(0.1)
-
-                    if not request.expect_response:
-                        cleared = await self._clear_incoming_buffer(delay=0.1)
-
-                        if cleared:
-                            _LOGGER.debug("RNET cleared: %s", hex_dump(cleared))
-                        if not request.future.done():
-                            request.future.set_result(None)
+                chunk = await reader.read(256)
+                if not chunk:
+                    raise ConnectionError("RNET connection closed by peer")
+                for raw in frames.feed(chunk):
+                    try:
+                        frame = p.decode(raw)
+                    except p.RNETProtocolError as err:
+                        _LOGGER.debug("Dropping RNET packet: %s", err)
                         continue
-
-                    assert request.response_signature
-                    response = await self._read_matching_message(
-                        signature=request.response_signature
-                    )
-
-                    _LOGGER.debug("RNET recv: %s", hex_dump(response))
-
-                    ack = await self._build_ack(response)
-                    _LOGGER.debug("RNET ack: %s", hex_dump(ack))
-                    await self.connection_handler.write(ack)
-
-                    if not request.future.done():
-                        request.future.set_result(response)
-                except asyncio.CancelledError:
-                    if not request.future.done():
-                        request.future.cancel()
-                    raise
-
-                except Exception as err:
-                    _LOGGER.debug("RNET request failed", exc_info=err)
-                    if not request.future.done():
-                        request.future.set_exception(err)
+                    await self._handle_frame(frame)
         except asyncio.CancelledError:
-            _LOGGER.debug("RNET consumer handler cancelled")
             raise
-        finally:
-            while not self._queue.empty():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    pending = self._queue.get_nowait()
-                    if not pending.future.done():
-                        pending.future.cancel()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("RNET connection lost: %s", err)
+            self._fail_pending(RussoundError(f"RNET connection lost: {err}"))
+            await self._notify(RNETUpdate(RNETUpdateKind.CONNECTION))
 
-    async def _read_message(self) -> bytes:
-        """Read one complete RNET packet from the device."""
-        if self.connection_handler.reader is None:
-            raise RussoundError("RNET reader is not connected")
+    async def _handle_frame(self, frame: p.RNETFrame) -> None:
+        _LOGGER.debug(
+            "RNET recv %s -> %s type %02X: %s",
+            frame.source,
+            frame.target,
+            frame.msg_type,
+            hex_dump(frame.raw),
+        )
+        for listener in list(self._frame_listeners):
+            try:
+                listener(frame)
+            except Exception:
+                _LOGGER.exception("RNET frame listener failed")
 
-        while True:
-            first = await self.connection_handler.reader.readexactly(1)
-            if first[0] == 0xF0:
-                break
+        if self._is_for_us(frame):
+            if (
+                frame.msg_type == p.MSG_SET_DATA
+                and frame.source.keypad == p.KEYPAD_CONTROLLER
+            ):
+                # Acknowledge first so the controller does not re-send.
+                await self._write(p.build_ack(frame, p.HANDSHAKE_DATA))
+                self._resolve_pending(frame)
+            return
 
-        packet = bytearray(first)
+        if (
+            frame.target.keypad == p.KEYPAD_SOURCE_BROADCAST
+            and frame.msg_type == p.MSG_SET_DATA
+        ):
+            await self._handle_source_text(frame)
+            return
 
-        while True:
-            chunk = await self.connection_handler.reader.readexactly(1)
-            packet.extend(chunk)
-            if chunk[0] == 0xF7:
-                return bytes(packet)
-
-    async def _read_matching_message(self, signature: bytes) -> bytes:
-        """Read one complete RNET packet from the device."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + RNET_TIMEOUT
-
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Timed out waiting for RNET response containing {hex_dump(signature)}"
-                )
-            packet = await asyncio.wait_for(self._read_message(), timeout=remaining)
-
-            _LOGGER.debug("RNET recv candidate: %s", hex_dump(packet))
-
-            if signature in packet:
-                return packet
-
-    async def _clear_incoming_buffer(self, delay: float = 0.1) -> bytes:
-        """Wait briefly, then read and return one chunk of available data.
-
-        Used for commands like zone power where we do not care about a specific
-        response, but want to clear any returned bytes before sending the next
-        command.
-        """
-        if self.connection_handler.reader is None:
-            raise RuntimeError("RNET reader is not connected")
-
-        await asyncio.sleep(delay)
-
-        try:
-            data = await asyncio.wait_for(
-                self.connection_handler.reader.read(4096), timeout=0.1
-            )
-        except asyncio.TimeoutError:
-            return b""
-
-        return data
+        self._track_zone_activity(frame)
 
     @staticmethod
-    async def _build_ack(message: bytes) -> bytes:
-        """Build a minimal RNET ACK for a received message."""
-        if len(message) < 8:
-            raise ValueError("Message too short to build ACK")
-        if message[0] != 0xF0 or message[-1] != 0xF7:
-            raise ValueError("Invalid RNET packet")
+    def _is_for_us(frame: p.RNETFrame) -> bool:
+        return (
+            frame.target.keypad == p.KEYPAD_THIRD_PARTY
+            and frame.target.controller == 0x00
+        )
 
-        target_device_id = message[1:4]
-        source_device_id = message[4:7]
+    def _resolve_pending(self, frame: p.RNETFrame) -> None:
+        try:
+            message = p.parse_data_message(frame.body)
+        except p.RNETProtocolError as err:
+            _LOGGER.debug("Ignoring reply: %s", err)
+            return
+        # Replies carry the requested path as their *source* path.
+        key = (frame.source.controller, message.source_path)
+        future = self._pending.get(key)
+        if future is not None and not future.done():
+            future.set_result(message)
 
-        ack_payload = [0xF0, *source_device_id, *target_device_id, 0x02, 0x06]
+    async def _handle_source_text(self, frame: p.RNETFrame) -> None:
+        try:
+            message = p.parse_data_message(frame.body)
+        except p.RNETProtocolError:
+            return
+        parsed = p.parse_source_text(message.data)
+        if parsed is None:
+            return
+        _, source_index, field_id, text = parsed
+        key = (frame.source.controller + 1, source_index + 1)
+        if field_id is None:
+            if self.source_text.get(key) == text:
+                return
+            self.source_text[key] = text
+        else:
+            fields = self.source_fields.setdefault(key, {})
+            if fields.get(field_id) == text:
+                return
+            fields[field_id] = text
+        await self._notify(RNETUpdate(RNETUpdateKind.SOURCE_TEXT, *key))
 
-        checksum = calculate_checksum(ack_payload)
-        return bytes([*ack_payload, checksum, 0xF7])
+    def _track_zone_activity(self, frame: p.RNETFrame) -> None:
+        """Refresh zones that bus traffic shows may have changed."""
+        src, dst = frame.source, frame.target
+        if (
+            src.keypad == p.KEYPAD_CONTROLLER
+            and dst.controller < MAX_CONTROLLERS
+            and dst.zone < MAX_ZONES
+            and dst.keypad != p.KEYPAD_THIRD_PARTY
+        ):
+            # A controller updating a zone's keypads.
+            self._schedule_refresh(dst.controller + 1, dst.zone + 1)
+        elif (
+            src.keypad < p.KEYPAD_THIRD_PARTY
+            and src.controller < MAX_CONTROLLERS
+            and src.zone < MAX_ZONES
+            and dst.keypad == p.KEYPAD_CONTROLLER
+            and frame.msg_type == p.MSG_EVENT
+        ):
+            # A keypad sending a button press to its controller.
+            self._schedule_refresh(src.controller + 1, src.zone + 1)
+        elif (
+            dst.controller == p.CONTROLLER_ALL_CONTROLLERS
+            and frame.msg_type == p.MSG_EVENT
+        ):
+            with contextlib.suppress(p.RNETProtocolError):
+                event = p.parse_event_message(frame.body)
+                if event.event_id == p.EVENT_ALL_ON_OFF:
+                    for controller, zone in self.watched_zones:
+                        self._schedule_refresh(controller, zone)
+
+    def _fail_pending(self, err: Exception) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(err)
+        self._pending.clear()
+
+    # ------------------------------------------------------------------
+    # Writing
+    # ------------------------------------------------------------------
+
+    async def _write(self, packet: bytes) -> None:
+        """Write a packet, keeping the recommended gap between messages."""
+        async with self._send_lock:
+            loop = asyncio.get_running_loop()
+            wait = self._last_send + self.send_interval - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            _LOGGER.debug("RNET send: %s", hex_dump(packet))
+            await self.connection_handler.write(packet)
+            self._last_send = loop.time()
+
+    def _sender(self, zone_index: int = 0) -> p.DeviceId:
+        return p.DeviceId(0x00, zone_index, p.KEYPAD_THIRD_PARTY)
+
+    async def _send_event(
+        self,
+        target: p.DeviceId,
+        source_zone: int,
+        *,
+        path: Iterable[int],
+        event_id: int,
+        timestamp: int = 0,
+        data: int = 0,
+        priority: int = 1,
+    ) -> None:
+        body = p.event_body(path, event_id, timestamp, data, priority)
+        await self._write(
+            p.encode(target, self._sender(source_zone), p.MSG_EVENT, body)
+        )
+
+    async def _request(
+        self, controller_index: int, path: tuple[int, ...]
+    ) -> p.DataMessage:
+        """Send a Request Data message and wait for the controller's reply."""
+        target = p.DeviceId(controller_index, 0x00, p.KEYPAD_CONTROLLER)
+        packet = p.encode(
+            target, self._sender(), p.MSG_REQUEST_DATA, p.request_body(path)
+        )
+        key = (controller_index, path)
+        loop = asyncio.get_running_loop()
+        async with self._request_lock:
+            for attempt in range(2):
+                future: asyncio.Future[p.DataMessage] = loop.create_future()
+                self._pending[key] = future
+                try:
+                    await self._write(packet)
+                    return await asyncio.wait_for(future, self.request_timeout)
+                except TimeoutError:
+                    _LOGGER.debug("RNET request %s timed out (try %s)", path, attempt)
+                finally:
+                    if self._pending.get(key) is future:
+                        del self._pending[key]
+        raise RNETTimeoutError(
+            f"No reply from controller {controller_index + 1} for path {path}"
+        )
+
+    async def _set_zone_data(
+        self, controller: int, zone: int, param: int, value: int
+    ) -> None:
+        c, z = self._validate_controller_zone(controller, zone)
+        body = p.set_data_body((0x02, 0x00, z, 0x00, param), [value])
+        await self._write(
+            p.encode(
+                p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+                self._sender(z if self.mca_compatibility else 0x00),
+                p.MSG_SET_DATA,
+                body,
+            )
+        )
+        self._schedule_refresh(controller, zone)
+
+    # ------------------------------------------------------------------
+    # Zone commands
+    # ------------------------------------------------------------------
+
+    async def get_all_zone_info(self, controller: int, zone: int) -> RNETZoneInfo:
+        """Request all available states for a zone (and update the cache)."""
+        c, z = self._validate_controller_zone(controller, zone)
+        message = await self._request(c, (0x02, 0x00, z, 0x07))
+        info = RNETZoneInfo.from_data(message.data)
+        key = (controller, zone)
+        changed = self.zones.get(key) != info
+        self.zones[key] = info
+        if changed:
+            await self._notify(RNETUpdate(RNETUpdateKind.ZONE, controller, zone))
+        return info
 
     async def set_zone_power(self, controller: int, zone: int, power: bool) -> None:
         """Turn a zone on or off."""
-        value = 0x01 if power else 0x00
-        controller, zone = self._validate_controller_zone(controller, zone)
-        payload = [
-            0xF0,
-            controller,
-            0x00,
-            0x7F,
-            0x00,
-            zone if self.mca_compatibility else 0x00,
-            0x70,
-            0x05,
-            0x02,
-            0x02,
-            0x00,
-            0x00,
-            0xF1,
-            0x23,
-            0x00,
-            value,
-            0x00,
-            zone,
-            0x00,
-            0x01,
-        ]
+        c, z = self._validate_controller_zone(controller, zone)
+        await self._send_event(
+            p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+            z if self.mca_compatibility else 0x00,
+            path=(0x02, 0x00),
+            event_id=p.EVENT_ZONE_ON_OFF,
+            timestamp=0x01 if power else 0x00,
+            data=z,
+        )
+        self._schedule_refresh(controller, zone)
 
-        packet = build_packet(payload)
-        await self._send_fire_and_forget(packet)
+    async def set_all_zones_power(self, power: bool) -> None:
+        """Turn all zones (that allow it) on or off on every controller."""
+        await self._send_event(
+            p.DeviceId(p.CONTROLLER_ALL_CONTROLLERS, 0x00, p.KEYPAD_CONTROLLER),
+            0x00,
+            path=(0x02, 0x00),
+            event_id=p.EVENT_ALL_ON_OFF,
+            timestamp=0x01 if power else 0x00,
+        )
+        for controller, zone in self.watched_zones:
+            self._schedule_refresh(controller, zone)
 
     async def set_volume(self, controller: int, zone: int, volume: int) -> None:
-        """Set volume (0–50)."""
-        controller, zone = self._validate_controller_zone(controller, zone)
+        """Set volume (0–50; keypads display twice this value)."""
+        c, z = self._validate_controller_zone(controller, zone)
         if not 0 <= volume <= 50:
             raise ValueError("Volume must be 0–50")
-
-        payload = [
-            0xF0,
-            controller,
-            0x00,
-            0x7F,
-            0x00,
-            zone if self.mca_compatibility else 0x00,
-            0x70,
-            0x05,
-            0x02,
-            0x02,
-            0x00,
-            0x00,
-            0xF1,
-            0x21,
-            0x00,
-            volume,
-            0x00,
-            zone,
-            0x00,
-            0x01,
-        ]
-
-        packet = build_packet(payload)
-        await self._send_fire_and_forget(packet)
+        await self._send_event(
+            p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+            z if self.mca_compatibility else 0x00,
+            path=(0x02, 0x00),
+            event_id=p.EVENT_SET_VOLUME,
+            timestamp=volume,
+            data=z,
+        )
+        self._schedule_refresh(controller, zone)
 
     async def select_source(self, controller: int, zone: int, source: int) -> None:
         """Select source (1-based)."""
-        controller, zone = self._validate_controller_zone(controller, zone)
-        if not 1 <= source <= 8:
-            raise ValueError("Source must be 1–8")
-
-        source_raw = source - 1
-
-        payload = [
-            0xF0,
-            controller,
-            0x00,
-            0x7F,
-            0x00,
-            zone,
-            0x70,
-            0x05,
-            0x02,
-            0x00,
-            0x00,
-            0x00,
-            0xF1,
-            0x3E,
-            0x00,
-            0x00,
-            0x00,
-            source_raw,
-            0x00,
-            0x01,
-        ]
-
-        packet = build_packet(payload)
-        await self._send_fire_and_forget(packet)
-
-    async def get_all_zone_info(self, controller: int, zone: int) -> RNETZoneInfo:
-        """Request all available states for a zone."""
-        controller, zone = self._validate_controller_zone(controller, zone)
-        payload = [
-            0xF0,
-            controller,
-            0x00,
-            0x7F,
-            0x00,
-            0x00,
-            0x70,
-            0x01,  # Request Data
-            0x04,
-            0x02,
-            0x00,
-            zone,
-            0x07,  # Get All Zone Info
-            0x00,
-            0x00,
-        ]
-
-        response_signature = bytes([0x04, 0x02, 0x00, zone, 0x07])
-
-        packet = build_packet(payload)
-        response = await self._send_with_response(packet, response_signature)
-
-        if len(response) < 34:
-            raise ValueError(
-                f"Unexpected Get All Zone Info response length: {len(response)}"
-            )
-
-        return RNETZoneInfo(
-            power_raw=response[20],
-            source_raw=response[21],
-            volume_raw=response[22],
-            bass_raw=response[23],
-            treble_raw=response[24],
-            loudness_raw=response[25],
-            balance_raw=response[26],
-            system_on_raw=response[27],
-            shared_source_raw=response[28],
-            party_mode_raw=response[29],
-            do_not_disturb_raw=response[30],
+        c, z = self._validate_controller_zone(controller, zone)
+        if not 1 <= source <= MAX_SOURCES:
+            raise ValueError(f"Source must be 1–{MAX_SOURCES}")
+        await self._send_event(
+            p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+            z,
+            path=(0x00, 0x00),
+            event_id=p.EVENT_SELECT_SOURCE,
+            data=source - 1,
         )
+        self._schedule_refresh(controller, zone)
+
+    async def send_keypad_event(self, controller: int, zone: int, key: int) -> None:
+        """Send a keypad button event (section 6.1) as if pressed in the zone."""
+        c, z = self._validate_controller_zone(controller, zone)
+        await self._send_event(
+            p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+            z,
+            path=(0x02, 0x00),
+            event_id=key,
+        )
+        self._schedule_refresh(controller, zone)
+
+    async def send_remote_key(self, controller: int, zone: int, key: int) -> None:
+        """Send a remote-control key code (section 6.2) for a zone."""
+        c, z = self._validate_controller_zone(controller, zone)
+        await self._send_event(
+            p.DeviceId(c, 0x00, p.KEYPAD_CONTROLLER),
+            z,
+            path=(0x02, 0x00),
+            event_id=p.EVENT_REMOTE_KEY_RELEASE,
+            data=key,
+        )
+        self._schedule_refresh(controller, zone)
+
+    async def volume_up(self, controller: int, zone: int) -> None:
+        """Step the zone volume up."""
+        await self.send_keypad_event(controller, zone, KEYPAD_VOLUME_UP)
+
+    async def volume_down(self, controller: int, zone: int) -> None:
+        """Step the zone volume down."""
+        await self.send_keypad_event(controller, zone, KEYPAD_VOLUME_DOWN)
 
     async def toggle_mute(self, controller: int, zone: int) -> None:
-        """Toggle mute for a zone."""
-        controller, zone = self._validate_controller_zone(controller, zone)
-        payload = [
-            0xF0,
-            controller,
-            0x00,
-            0x7F,
-            0x00,
-            zone,
-            0x70,
-            0x05,
-            0x02,
-            0x02,
-            0x00,
-            0x00,
-            0xF1,
-            0x40,
-            0x00,
-            0x00,
-            0x00,
-            0x0D,
-            0x00,
-            0x01,
-        ]
+        """Toggle mute for a zone. RNET does not report mute state."""
+        await self.send_remote_key(controller, zone, REMOTE_MUTE)
 
-        packet = build_packet(payload)
-        await self._send_fire_and_forget(packet)
+    async def set_bass(self, controller: int, zone: int, bass: int) -> None:
+        """Set bass, -10..+10."""
+        await self._set_zone_data(controller, zone, PARAM_BASS, _tone(bass))
+
+    async def set_treble(self, controller: int, zone: int, treble: int) -> None:
+        """Set treble, -10..+10."""
+        await self._set_zone_data(controller, zone, PARAM_TREBLE, _tone(treble))
+
+    async def set_balance(self, controller: int, zone: int, balance: int) -> None:
+        """Set balance, -10 (left) .. 0 (center) .. +10 (right)."""
+        await self._set_zone_data(controller, zone, PARAM_BALANCE, _tone(balance))
+
+    async def set_loudness(self, controller: int, zone: int, loudness: bool) -> None:
+        """Turn loudness on or off."""
+        await self._set_zone_data(controller, zone, PARAM_LOUDNESS, int(loudness))
+
+    async def set_turn_on_volume(self, controller: int, zone: int, volume: int) -> None:
+        """Set the zone's turn-on volume (0–50)."""
+        if not 0 <= volume <= 50:
+            raise ValueError("Volume must be 0–50")
+        await self._set_zone_data(controller, zone, PARAM_TURN_ON_VOLUME, volume)
+
+    async def set_do_not_disturb(self, controller: int, zone: int, dnd: bool) -> None:
+        """Turn Do Not Disturb on or off."""
+        await self._set_zone_data(controller, zone, PARAM_DO_NOT_DISTURB, int(dnd))
+
+    async def set_party_mode(
+        self, controller: int, zone: int, mode: PartyMode | str
+    ) -> None:
+        """Set party mode to off, on or master."""
+        value = {PartyMode.OFF: 0, PartyMode.ON: 1, PartyMode.MASTER: 2}[
+            PartyMode(mode)
+        ]
+        await self._set_zone_data(controller, zone, PARAM_PARTY_MODE, value)
+
+    # ------------------------------------------------------------------
+    # Internal tuner (CAM6.6T) and other RNET peripheral tuners
+    # ------------------------------------------------------------------
+
+    async def tuner_command(
+        self, controller: int, event_id: int, source: int = 1
+    ) -> None:
+        """Send a tuner event to the peripheral tuner at ``controller``/``source``.
+
+        A CAM6.6T's internal tuner is always source 1 on that controller.
+        """
+        c = self._validate_controller(controller)
+        if not 1 <= source <= MAX_SOURCES:
+            raise ValueError(f"Source must be 1–{MAX_SOURCES}")
+        s = source - 1
+        await self._write(
+            p.encode(
+                p.DeviceId(c, p.ZONE_PERIPHERAL, s),
+                self._sender(),
+                p.MSG_EVENT,
+                [
+                    0x02,
+                    0x01,
+                    0x00,
+                    0x02,
+                    0x01,
+                    0x00,
+                    event_id,
+                    0x00,
+                    p.KEYPAD_THIRD_PARTY,  # where the tuner sends display replies
+                    0x00,
+                    s,
+                    0x00,
+                    0x01,
+                ],
+            )
+        )
+
+    async def tuner_tune_up(self, controller: int, source: int = 1) -> None:
+        """Tune up one step."""
+        await self.tuner_command(controller, TUNER_TUNE_UP, source)
+
+    async def tuner_tune_down(self, controller: int, source: int = 1) -> None:
+        """Tune down one step."""
+        await self.tuner_command(controller, TUNER_TUNE_DOWN, source)
+
+    async def tuner_seek(self, controller: int, source: int = 1) -> None:
+        """Seek to the next station."""
+        await self.tuner_command(controller, TUNER_SEEK, source)
+
+    async def tuner_preset_up(self, controller: int, source: int = 1) -> None:
+        """Next preset in the current bank."""
+        await self.tuner_command(controller, TUNER_PRESET_UP, source)
+
+    async def tuner_preset_down(self, controller: int, source: int = 1) -> None:
+        """Previous preset in the current bank."""
+        await self.tuner_command(controller, TUNER_PRESET_DOWN, source)
+
+    async def tuner_select_preset(
+        self, controller: int, preset: int, source: int = 1
+    ) -> None:
+        """Recall preset 1–6 in the current bank."""
+        if not 1 <= preset <= 6:
+            raise ValueError("Preset must be 1–6")
+        await self.tuner_command(controller, TUNER_DIRECT_PRESET, source)
+        await self.tuner_command(controller, TUNER_DIGITS[str(preset)], source)
+
+    async def tuner_select_bank(
+        self, controller: int, bank: int, source: int = 1
+    ) -> None:
+        """Select preset bank 1–6."""
+        if not 1 <= bank <= 6:
+            raise ValueError("Bank must be 1–6")
+        await self.tuner_command(controller, TUNER_DIRECT_BANK, source)
+        await self.tuner_command(controller, TUNER_DIGITS[str(bank)], source)
+
+    async def tuner_save_preset(
+        self, controller: int, preset: int, source: int = 1
+    ) -> None:
+        """Save the current station as preset 1–6 in the current bank."""
+        if not 1 <= preset <= 6:
+            raise ValueError("Preset must be 1–6")
+        await self.tuner_command(controller, TUNER_SAVE_PRESET_1 + preset - 1, source)
+
+    async def tuner_set_band(
+        self, controller: int, band: TunerBand | str, source: int = 1
+    ) -> None:
+        """Switch to AM or FM."""
+        event = TUNER_AM if TunerBand(band) is TunerBand.AM else TUNER_FM
+        await self.tuner_command(controller, event, source)
+
+    async def tuner_tune_frequency(
+        self, controller: int, frequency: str, source: int = 1
+    ) -> None:
+        """Tune directly, e.g. ``"101.7"`` (FM) or ``"1230"`` (AM).
+
+        The tuner picks AM or FM from the digits entered (up to four).
+        """
+        digits = frequency.replace(".", "").strip()
+        if not digits.isdigit() or not 1 <= len(digits) <= 4:
+            raise ValueError(f"Invalid frequency: {frequency!r}")
+        await self.tuner_command(controller, TUNER_DIRECT_TUNE, source)
+        for digit in digits:
+            await self.tuner_command(controller, TUNER_DIGITS[digit], source)
+
+    # ------------------------------------------------------------------
+    # Validation helpers
+    # ------------------------------------------------------------------
 
     @staticmethod
-    def _validate_controller_zone(controller: int, zone: int) -> tuple[int, int]:
-        """Validate the controller and zone are valid."""
-        if not (1 <= controller <= 6):
-            raise ValueError(f"controller must be in [1, 6], got {controller}")
-        if not (1 <= zone <= 8):
-            raise ValueError(f"zone must be in [1, 8], got {zone}")
-        return controller - 1, zone - 1
+    def _validate_controller(controller: int) -> int:
+        if not 1 <= controller <= MAX_CONTROLLERS:
+            raise ValueError(
+                f"controller must be in [1, {MAX_CONTROLLERS}], got {controller}"
+            )
+        return controller - 1
+
+    @classmethod
+    def _validate_controller_zone(cls, controller: int, zone: int) -> tuple[int, int]:
+        """Validate the controller and zone and return zero-based indexes."""
+        c = cls._validate_controller(controller)
+        if not 1 <= zone <= MAX_ZONES:
+            raise ValueError(f"zone must be in [1, {MAX_ZONES}], got {zone}")
+        return c, zone - 1
+
+
+def _tone(value: int) -> int:
+    if not -10 <= value <= 10:
+        raise ValueError("Value must be -10..+10")
+    return value + 10
