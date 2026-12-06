@@ -2,8 +2,12 @@
 
 __all__ = [
     "PartyMode",
+    "RNETEvent",
+    "RNETEventKind",
     "RNETProtocolError",
     "RNETTimeoutError",
+    "RNETUpdate",
+    "RNETUpdateKind",
     "RNETZoneInfo",
     "RussoundRNETClient",
 ]
@@ -11,4 +15,11 @@ __all__ = [
 from aiorussound.exceptions import RNETProtocolError, RNETTimeoutError
 
 from .client import RussoundRNETClient
-from .models import PartyMode, RNETZoneInfo
+from .models import (
+    PartyMode,
+    RNETEvent,
+    RNETEventKind,
+    RNETUpdate,
+    RNETUpdateKind,
+    RNETZoneInfo,
+)

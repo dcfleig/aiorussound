@@ -4,13 +4,13 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-zone-commands** (2 of 8).
+This branch: **rnet-events** (3 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
 | 1 | `rnet-harden` | framing, acks, request handling |
-| 2 | `rnet-zone-commands` (this branch) | remaining zone commands, mute |
-| 3 | `rnet-events` | events and live state |
+| 2 | `rnet-zone-commands` | remaining zone commands, mute |
+| 3 | `rnet-events` (this branch) | events and live state |
 | 4 | `rnet-display-text` | keypad display text, background color |
 | 5 | `rnet-tuner` | internal tuner |
 | 6 | `rnet-config` | read configuration, discovery |
@@ -53,21 +53,21 @@ This branch: **rnet-zone-commands** (2 of 8).
 
 ## Events and live state
 
-- [ ] `register_event_callbacks(cb)` / `unregister_event_callbacks(cb)`: `await cb(client, RNETEvent)` _(rnet-events)_
-- [ ] Event `KEYPAD_KEY`: keypad button pressed (controller, zone, key) _(rnet-events)_
-- [ ] Event `REMOTE_KEY`: IR remote key through a keypad _(rnet-events)_
-- [ ] Event `ZONE_POWER`: controller reports a zone turned on/off _(rnet-events)_
-- [ ] Event `ALL_ZONES_POWER`: All On / All Off _(rnet-events)_
-- [ ] Event `CONTROLLER_RESTART` (0xD4): also refreshes that controller's watched zones _(rnet-events)_
-- [ ] Event `DO_NOT_DISTURB` (0xD5): a zone's DND changed (`value` 1 = on) _(rnet-events)_
-- [ ] Event `KEYPAD_SETUP` (0x05): a keypad entered setup mode (`value` = option) _(rnet-events)_
-- [ ] Assumed mute follows keypad mute keys and clears on zone power, All On/Off and restarts _(rnet-events)_
-- [ ] Event `OTHER`: any other event (e.g. controller-to-tuner commands, `0xC8` link broadcasts) _(rnet-events)_
-- [ ] `register_state_update_callbacks(cb)` / `unregister_state_update_callbacks(cb)`: `await cb(client, RNETUpdate)` (`ZONE`, `CONNECTION`), as in the RIO client _(rnet-events)_
-- [ ] `zones[(controller, zone)]` cache, `watch_zones()`, `refresh_zone()`, `refresh_all()` _(rnet-events)_
-- [ ] Watched zones refresh automatically on bus activity and after our commands _(rnet-events)_
-- [ ] `start_polling(interval)` / `stop_polling()` _(rnet-events)_
-- [ ] `add_frame_listener(cb)` / `remove_frame_listener(cb)` for raw packets _(rnet-events)_
+- [x] `register_event_callbacks(cb)` / `unregister_event_callbacks(cb)`: `await cb(client, RNETEvent)` _(rnet-events)_
+- [x] Event `KEYPAD_KEY`: keypad button pressed (controller, zone, key) _(rnet-events)_
+- [x] Event `REMOTE_KEY`: IR remote key through a keypad _(rnet-events)_
+- [x] Event `ZONE_POWER`: controller reports a zone turned on/off _(rnet-events)_
+- [x] Event `ALL_ZONES_POWER`: All On / All Off _(rnet-events)_
+- [x] Event `CONTROLLER_RESTART` (0xD4): also refreshes that controller's watched zones _(rnet-events)_
+- [x] Event `DO_NOT_DISTURB` (0xD5): a zone's DND changed (`value` 1 = on) _(rnet-events)_
+- [x] Event `KEYPAD_SETUP` (0x05): a keypad entered setup mode (`value` = option) _(rnet-events)_
+- [x] Assumed mute follows keypad mute keys and clears on zone power, All On/Off and restarts _(rnet-events)_
+- [x] Event `OTHER`: any other event (e.g. controller-to-tuner commands, `0xC8` link broadcasts) _(rnet-events)_
+- [x] `register_state_update_callbacks(cb)` / `unregister_state_update_callbacks(cb)`: `await cb(client, RNETUpdate)` (`ZONE`, `CONNECTION`), as in the RIO client _(rnet-events)_
+- [x] `zones[(controller, zone)]` cache, `watch_zones()`, `refresh_zone()`, `refresh_all()` _(rnet-events)_
+- [x] Watched zones refresh automatically on bus activity and after our commands _(rnet-events)_
+- [x] `start_polling(interval)` / `stop_polling()` _(rnet-events)_
+- [x] `add_frame_listener(cb)` / `remove_frame_listener(cb)` for raw packets _(rnet-events)_
 - [ ] Update `SOURCE_TEXT`: tuner station text changed _(rnet-tuner)_
 - [ ] Update `SOURCE_NAME`: a source's name was learned _(rnet-config)_
 - [ ] Update `CUSTOM_NAMES`: a controller's custom names were read or changed _(rnet-config)_

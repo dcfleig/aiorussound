@@ -50,6 +50,10 @@ EVENT_SET_VOLUME = 0xDE
 EVENT_SELECT_SOURCE = 0xC1
 EVENT_REMOTE_KEY_RELEASE = 0xBF
 EVENT_DEVICE_RESTART = 0x0155
+# Seen by the old Elve driver; not in the published spec.
+EVENT_KEYPAD_SETUP = 0x05  # a keypad entered setup mode (timestamp = option)
+EVENT_CONTROLLER_RESTART = 0xD4  # a controller restarted
+EVENT_DO_NOT_DISTURB = 0xD5  # a zone's DND changed (timestamp bit 0 = on)
 
 
 class DeviceId(NamedTuple):
@@ -211,6 +215,37 @@ def parse_data_message(body: bytes) -> DataMessage:
     if len(data) != length:
         raise RNETProtocolError(f"Truncated data payload: {body.hex(' ')}")
     return DataMessage(target_path, source_path, packet_number, packet_count, data)
+
+
+@dataclass(frozen=True, slots=True)
+class EventMessage:
+    """The body of an Event message (type 0x05)."""
+
+    target_path: tuple[int, ...]
+    source_path: tuple[int, ...]
+    event_id: int
+    timestamp: int
+    data: int
+    priority: int
+
+
+def parse_event_message(body: bytes) -> EventMessage:
+    """Parse the body of an Event message."""
+    try:
+        pos = 0
+        target_len = body[pos]
+        target_path = tuple(body[pos + 1 : pos + 1 + target_len])
+        pos += 1 + target_len
+        source_len = body[pos]
+        source_path = tuple(body[pos + 1 : pos + 1 + source_len])
+        pos += 1 + source_len
+        event_id = body[pos] | (body[pos + 1] << 8)
+        timestamp = body[pos + 2] | (body[pos + 3] << 8)
+        data = body[pos + 4] | (body[pos + 5] << 8)
+        priority = body[pos + 6]
+    except IndexError as err:
+        raise RNETProtocolError(f"Truncated event message: {body.hex(' ')}") from err
+    return EventMessage(target_path, source_path, event_id, timestamp, data, priority)
 
 
 def event_body(

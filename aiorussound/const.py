@@ -28,6 +28,8 @@ MAX_RNET_ZONES = 8
 
 MAX_RNET_SOURCES = 8
 
+RNET_REFRESH_DELAY = 0.5
+
 PRESET_COMPATIBLE_SOURCES = [
     "RNET AM/FM Tuner (Internal)",
     "RNET XM Tuner (Internal)",

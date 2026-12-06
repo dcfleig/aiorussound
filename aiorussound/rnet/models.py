@@ -95,3 +95,54 @@ class PartyMode(StrEnum):
     OFF = "off"
     ON = "on"
     MASTER = "master"
+
+
+class RNETUpdateKind(StrEnum):
+    """What changed in an :class:`RNETUpdate`."""
+
+    ZONE = "zone"
+    CONNECTION = "connection"
+
+
+@dataclass(frozen=True, slots=True)
+class RNETUpdate:
+    """A state change notification.
+
+    For ``ZONE`` updates ``controller`` and ``zone`` are 1-based and the new
+    state is in ``RussoundRNETClient.zones[(controller, zone)]``.
+    """
+
+    kind: RNETUpdateKind
+    controller: int = 0
+    zone: int = 0
+
+
+class RNETEventKind(StrEnum):
+    """Kinds of events seen on the RNET bus."""
+
+    KEYPAD_KEY = "keypad_key"  # a keypad button was pressed
+    REMOTE_KEY = "remote_key"  # an IR remote key was used through a keypad
+    ZONE_POWER = "zone_power"  # a controller reported a zone turning on/off
+    ALL_ZONES_POWER = "all_zones_power"  # All On / All Off
+    CONTROLLER_RESTART = "controller_restart"  # a controller restarted
+    DO_NOT_DISTURB = "do_not_disturb"  # a zone's DND changed (value 1 = on)
+    KEYPAD_SETUP = "keypad_setup"  # a keypad entered setup mode (value = option)
+    OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class RNETEvent:
+    """An event message seen on the bus, decoded.
+
+    ``controller`` and ``zone`` are 1-based (0 when not tied to a zone).
+    ``key`` is the keypad event or remote key code for key events.
+    ``value`` is the first event value word (e.g. 1 = on for power events).
+    """
+
+    kind: RNETEventKind
+    controller: int
+    zone: int
+    event_id: int
+    key: int | None = None
+    value: int = 0
+    data: int = 0

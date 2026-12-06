@@ -8,14 +8,23 @@ controllers.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
 
 import pytest
 import pytest_asyncio
 
 from aiorussound import RussoundError
 from aiorussound.connection import RussoundConnectionHandler
-from aiorussound.rnet import PartyMode, RNETTimeoutError, RussoundRNETClient
+from aiorussound.rnet import (
+    PartyMode,
+    RNETEvent,
+    RNETEventKind,
+    RNETTimeoutError,
+    RNETUpdate,
+    RNETUpdateKind,
+    RussoundRNETClient,
+)
 from aiorussound.rnet import protocol as p
 from aiorussound.rnet.client import KEYPAD_PLAY
 
@@ -187,7 +196,9 @@ async def wait_for_writes(handler: FakeHandler, count: int) -> None:
 @pytest_asyncio.fixture
 async def client() -> AsyncIterator[RussoundRNETClient]:
     handler = FakeHandler()
-    rnet = RussoundRNETClient(handler, request_timeout=0.2, send_interval=0)
+    rnet = RussoundRNETClient(
+        handler, request_timeout=0.2, send_interval=0, refresh_delay=0.01
+    )
     await rnet.connect(announce=False)
     yield rnet
     await rnet.disconnect()
@@ -436,3 +447,152 @@ async def test_set_data_commands_validate(
     with pytest.raises(ValueError):
         await getattr(client, method)(1, 1, value)
     assert handler_of(client).sent == []
+
+
+# --- events and state -----------------------------------------------------------
+
+ZONE_POWER_EVENT = (
+    "F0 00 00 7D 00 00 7F 05 02 01 00 02 01 00 F1 23 00 01 00 00 00 01 23 F7"
+)
+KEYPAD_POWER_PRESS = (
+    "F0 01 00 7F 01 01 00 05 03 02 00 00 02 04 03 6C 00 00 00 00 00 01 08 F7"
+)
+REQUEST_C1_Z1 = h("F0 00 00 7F 00 00 70 01 04 02 00 00 07 00 00 7C F7")
+
+
+def collect(items: list[Any]) -> Callable[[RussoundRNETClient, Any], Awaitable[None]]:
+    """Return a callback that stores each update or event it is given."""
+
+    async def callback(_client: RussoundRNETClient, item: Any) -> None:
+        items.append(item)
+
+    return callback
+
+
+@pytest.mark.asyncio
+async def test_events_are_published(client: RussoundRNETClient) -> None:
+    """Events are published."""
+    handler = handler_of(client)
+    events: list[RNETEvent] = []
+    await client.register_event_callbacks(collect(events))
+    handler.feed(ZONE_POWER_EVENT)  # captured
+    handler.feed(KEYPAD_POWER_PRESS)  # captured: keypad in controller 2 zone 2
+    handler.feed(  # spec 6.2: zone 2 mute from a keypad's IR receiver
+        p.encode(
+            p.DeviceId(0, 0, 0x7F),
+            p.DeviceId(0, 1, 0x01),
+            p.MSG_EVENT,
+            p.event_body((0x02, 0x00), p.EVENT_REMOTE_KEY_RELEASE, data=0x0D),
+        ).hex()
+    )
+    handler.feed(  # captured controller-to-controller broadcast
+        "F0 7E 00 70 00 00 7F 05 02 01 00 02 01 00 F1 37 00 00 00 02 00 00 28 F7"
+    )
+    await asyncio.sleep(0.02)
+    assert events == [
+        RNETEvent(RNETEventKind.ZONE_POWER, 1, 1, 0xDC, value=1),
+        RNETEvent(RNETEventKind.KEYPAD_KEY, 2, 2, 0x6C, key=0x6C),
+        RNETEvent(RNETEventKind.REMOTE_KEY, 1, 2, 0xBF, key=0x0D, data=0x0D),
+        RNETEvent(RNETEventKind.OTHER, 1, 0, 0xC8, data=2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bus_activity_refreshes_watched_zone(client: RussoundRNETClient) -> None:
+    """Bus activity refreshes watched zone."""
+    handler = handler_of(client)
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    client.watch_zones([(1, 1)])
+    handler.feed(ZONE_POWER_EVENT)
+    handler.feed(ZONE_POWER_EVENT)  # bursts collapse into one refresh
+    await wait_for_writes(handler, 1)
+    assert handler.sent == [REQUEST_C1_Z1]
+    handler.feed(ZONE_REPLY_C1)
+    await asyncio.sleep(0.02)
+    assert client.zones[(1, 1)].volume == 10
+    assert updates == [RNETUpdate(RNETUpdateKind.ZONE, 1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_keypad_press_refreshes_its_zone(client: RussoundRNETClient) -> None:
+    """Keypad press refreshes its zone."""
+    handler = handler_of(client)
+    client.watch_zones([(2, 2)])
+    handler.feed(KEYPAD_POWER_PRESS)
+    await wait_for_writes(handler, 1)
+    assert handler.sent[0] == h("F0 01 00 7F 00 00 70 01 04 02 00 01 07 00 00 7E F7")
+
+
+@pytest.mark.asyncio
+async def test_unwatched_activity_is_ignored(client: RussoundRNETClient) -> None:
+    """Unwatched activity is ignored."""
+    handler = handler_of(client)
+    handler.feed(ZONE_POWER_EVENT)
+    await asyncio.sleep(0.05)
+    assert handler.sent == []
+
+
+@pytest.mark.asyncio
+async def test_command_refreshes_watched_zone(client: RussoundRNETClient) -> None:
+    """Command refreshes watched zone."""
+    handler = handler_of(client)
+    client.watch_zones([(1, 1)])
+    await client.set_volume(1, 1, 20)
+    await wait_for_writes(handler, 2)
+    assert handler.sent[1] == REQUEST_C1_Z1
+
+
+@pytest.mark.asyncio
+async def test_unchanged_state_does_not_notify(client: RussoundRNETClient) -> None:
+    """Unchanged state does not notify."""
+    handler = handler_of(client)
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    for _ in range(2):
+        task = asyncio.create_task(client.refresh_zone(1, 1))
+        await asyncio.sleep(0.01)
+        handler.feed(ZONE_REPLY_C1)
+        await task
+    assert updates == [RNETUpdate(RNETUpdateKind.ZONE, 1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_polling_refreshes_watched_zones(client: RussoundRNETClient) -> None:
+    """Polling refreshes watched zones."""
+    handler = handler_of(client)
+    client.watch_zones([(1, 1)])
+    await client.start_polling(interval=60)
+    await wait_for_writes(handler, 1)
+    assert handler.sent[0] == REQUEST_C1_Z1
+    await client.stop_polling()
+
+
+@pytest.mark.asyncio
+async def test_unregister_event_callbacks(client: RussoundRNETClient) -> None:
+    """Unregister event callbacks."""
+    handler = handler_of(client)
+    seen: list[RNETEvent] = []
+
+    async def on_event(_client: RussoundRNETClient, event: RNETEvent) -> None:
+        seen.append(event)
+
+    await client.register_event_callbacks(on_event)
+    handler.feed(ZONE_POWER_EVENT)
+    await asyncio.sleep(0.02)
+    client.unregister_event_callbacks(on_event)
+    handler.feed(ZONE_POWER_EVENT)
+    await asyncio.sleep(0.02)
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_connection_loss_notifies(client: RussoundRNETClient) -> None:
+    """Connection loss notifies."""
+    handler = handler_of(client)
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    assert handler.reader is not None
+    handler.reader.feed_eof()
+    await asyncio.sleep(0.02)
+    assert updates == [RNETUpdate(RNETUpdateKind.CONNECTION)]

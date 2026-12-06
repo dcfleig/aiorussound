@@ -87,6 +87,28 @@ number (1-6) with each call.
 The client decodes `0xF1` escapes, validates checksums and acknowledges every
 controller reply, as the RNET protocol requires.
 
+The serial port sees all RNET bus traffic, so the client can publish live
+changes without heavy polling:
+
+```python
+async def on_event(client, event):  # keypad presses, zone power, ...
+    print(event)
+
+
+async def on_update(client, update):  # zone state changes
+    print(update)
+
+
+await client.register_event_callbacks(on_event)
+await client.register_state_update_callbacks(on_update)
+client.watch_zones([(1, z) for z in range(1, 7)] + [(2, z) for z in range(1, 7)])
+await client.refresh_all()
+await client.start_polling(30)  # optional safety net
+print(client.zones[(2, 3)])
+```
+
+`examples/rnet_monitor.py HOST PORT` is a read-only monitor for a live system.
+
 ## Acknowledgements
 This is the continuation of the `russound_rio` package. This wouldn't be possible without the excellent work from [@wickerwaka](https://github.com/wickerwaka) and [@chphilli](https://github.com/chphilli).
 

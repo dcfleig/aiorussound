@@ -9,6 +9,17 @@ escapes and checking checksums), acknowledges each Set Data reply addressed
 to us, and hands replies to the request waiting for them. Without the
 acknowledgement the controller re-sends its reply and stalls the bus for
 about 2.5 seconds (spec section 11).
+
+The serial port of a controller sees all traffic on the RNET bus. The client
+publishes it in three ways:
+
+* :meth:`RussoundRNETClient.register_event_callbacks` - decoded events such as
+  keypad button presses and zone power changes;
+* :meth:`RussoundRNETClient.register_state_update_callbacks` - zone state
+  changes. Zones passed to :meth:`RussoundRNETClient.watch_zones` are
+  re-read whenever bus traffic shows they changed (and optionally polled),
+  and the latest state is kept in ``RussoundRNETClient.zones``;
+* :meth:`RussoundRNETClient.add_frame_listener` - every raw decoded packet.
 """
 
 from __future__ import annotations
@@ -16,19 +27,28 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Any
 
 from aiorussound.connection import RussoundConnectionHandler
 from aiorussound.const import (
     MAX_RNET_CONTROLLERS,
     MAX_RNET_SOURCES,
     MAX_RNET_ZONES,
+    RNET_REFRESH_DELAY,
     RNET_SEND_INTERVAL,
     RNET_TIMEOUT,
 )
 from aiorussound.exceptions import RNETTimeoutError, RussoundError
 from aiorussound.rnet import protocol as p
-from aiorussound.rnet.models import PartyMode, RNETZoneInfo
+from aiorussound.rnet.models import (
+    PartyMode,
+    RNETEvent,
+    RNETEventKind,
+    RNETUpdate,
+    RNETUpdateKind,
+    RNETZoneInfo,
+)
 from aiorussound.util import hex_dump
 
 _LOGGER = logging.getLogger(__package__)
@@ -68,6 +88,18 @@ STEP_PLUS = KEYPAD_PLUS
 STEP_MINUS = KEYPAD_MINUS
 
 
+StateCallback = Callable[["RussoundRNETClient", RNETUpdate], Awaitable[None]]
+EventCallback = Callable[["RussoundRNETClient", RNETEvent], Awaitable[None]]
+FrameCallback = Callable[[p.RNETFrame], None]
+
+
+# Controller events about one zone, sent to that zone's keypads.
+_ZONE_EVENTS = {
+    p.EVENT_DO_NOT_DISTURB: RNETEventKind.DO_NOT_DISTURB,
+    p.EVENT_KEYPAD_SETUP: RNETEventKind.KEYPAD_SETUP,
+}
+
+
 class RussoundRNETClient:
     """Manages the RNET connection to one or more linked Russound controllers."""
 
@@ -78,13 +110,25 @@ class RussoundRNETClient:
         *,
         request_timeout: float = RNET_TIMEOUT,
         send_interval: float = RNET_SEND_INTERVAL,
+        refresh_delay: float = RNET_REFRESH_DELAY,
     ) -> None:
         """Initialize the client with a TCP or serial connection handler."""
         self.connection_handler = connection_handler
         self.mca_compatibility = mca_compatibility
         self.request_timeout = request_timeout
         self.send_interval = send_interval
+        self.refresh_delay = refresh_delay
 
+        # Latest zone state, keyed by 1-based (controller, zone).
+        self.zones: dict[tuple[int, int], RNETZoneInfo] = {}
+
+        self._watched: set[tuple[int, int]] = set()
+        self._state_update_callbacks: list[StateCallback] = []
+        self._event_callbacks: list[EventCallback] = []
+        self._frame_listeners: list[FrameCallback] = []
+        self._poll_task: asyncio.Task[None] | None = None
+        self._refresh_timers: dict[tuple[int, int], asyncio.TimerHandle] = {}
+        self._background: set[asyncio.Task[None]] = set()
         self._pending: dict[
             tuple[int, tuple[int, ...]], asyncio.Future[p.DataMessage]
         ] = {}
@@ -124,6 +168,12 @@ class RussoundRNETClient:
 
     async def disconnect(self) -> None:
         """Disconnect from the RNET device."""
+        await self.stop_polling()
+        for timer in self._refresh_timers.values():
+            timer.cancel()
+        self._refresh_timers.clear()
+        for task in list(self._background):
+            task.cancel()
         if self._reader_task is not None:
             self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -173,6 +223,7 @@ class RussoundRNETClient:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("RNET connection lost: %s", err)
             self._fail_pending(RussoundError(f"RNET connection lost: {err}"))
+            await self._notify_state(RNETUpdate(RNETUpdateKind.CONNECTION))
 
     async def _handle_frame(self, frame: p.RNETFrame) -> None:
         _LOGGER.debug(
@@ -182,14 +233,28 @@ class RussoundRNETClient:
             frame.msg_type,
             hex_dump(frame.raw),
         )
-        if (
-            self._is_for_us(frame)
-            and frame.msg_type == p.MSG_SET_DATA
-            and frame.source.keypad == p.KEYPAD_CONTROLLER
-        ):
-            # Acknowledge first so the controller does not re-send.
-            await self._write(p.build_ack(frame, p.HANDSHAKE_DATA))
-            self._resolve_pending(frame)
+        for listener in list(self._frame_listeners):
+            try:
+                listener(frame)
+            except Exception:
+                _LOGGER.exception("RNET frame listener failed")
+
+        if self._is_for_us(frame):
+            if (
+                frame.msg_type == p.MSG_SET_DATA
+                and frame.source.keypad == p.KEYPAD_CONTROLLER
+            ):
+                # Acknowledge first so the controller does not re-send.
+                await self._write(p.build_ack(frame, p.HANDSHAKE_DATA))
+                self._resolve_pending(frame)
+            return
+
+        if frame.msg_type == p.MSG_EVENT:
+            event = self._decode_event(frame)
+            if event is not None:
+                self._apply_event(event)
+                await self._notify_event(event)
+        self._track_zone_activity(frame)
 
     @staticmethod
     def _is_for_us(frame: p.RNETFrame) -> bool:
@@ -215,6 +280,261 @@ class RussoundRNETClient:
             if not future.done():
                 future.set_exception(err)
         self._pending.clear()
+
+    @staticmethod
+    def _decode_event(frame: p.RNETFrame) -> RNETEvent | None:
+        try:
+            message = p.parse_event_message(frame.body)
+        except p.RNETProtocolError:
+            return None
+        src, dst = frame.source, frame.target
+        if (
+            src.keypad < p.KEYPAD_THIRD_PARTY
+            and src.controller < MAX_RNET_CONTROLLERS
+            and src.zone < MAX_RNET_ZONES
+        ):
+            # Sent by a keypad: the zone is the keypad's own zone.
+            controller, zone = src.controller + 1, src.zone + 1
+            if message.event_id == p.EVENT_KEYPAD_SETUP:
+                kind, key = RNETEventKind.KEYPAD_SETUP, None
+            elif message.event_id == p.EVENT_REMOTE_KEY_RELEASE:
+                kind, key = RNETEventKind.REMOTE_KEY, message.data
+            elif message.event_id <= 0xFF:
+                kind, key = RNETEventKind.KEYPAD_KEY, message.event_id
+            else:
+                kind, key = RNETEventKind.OTHER, None
+        elif src.keypad == p.KEYPAD_CONTROLLER:
+            key = None
+            if message.event_id == p.EVENT_ALL_ON_OFF:
+                kind, controller, zone = RNETEventKind.ALL_ZONES_POWER, 0, 0
+            elif (
+                message.event_id == p.EVENT_ZONE_ON_OFF
+                and dst.controller < MAX_RNET_CONTROLLERS
+                and dst.zone < MAX_RNET_ZONES
+            ):
+                kind = RNETEventKind.ZONE_POWER
+                controller, zone = dst.controller + 1, dst.zone + 1
+            elif message.event_id == p.EVENT_CONTROLLER_RESTART:
+                kind = RNETEventKind.CONTROLLER_RESTART
+                controller, zone = src.controller + 1, 0
+            elif message.event_id in _ZONE_EVENTS and (
+                dst.controller < MAX_RNET_CONTROLLERS and dst.zone < MAX_RNET_ZONES
+            ):
+                kind = _ZONE_EVENTS[message.event_id]
+                controller, zone = dst.controller + 1, dst.zone + 1
+            else:
+                kind, controller, zone = RNETEventKind.OTHER, src.controller + 1, 0
+        else:
+            return None
+        value = message.timestamp
+        if kind is RNETEventKind.DO_NOT_DISTURB:
+            value &= 0x01
+        return RNETEvent(
+            kind=kind,
+            controller=controller,
+            zone=zone,
+            event_id=message.event_id,
+            key=key,
+            value=value,
+            data=message.data,
+        )
+
+    def _apply_event(self, event: RNETEvent) -> None:
+        """Keep assumed state in step with what the bus shows."""
+        key = (event.controller, event.zone)
+        if event.kind is RNETEventKind.ZONE_POWER:
+            # Turning a zone on or off clears its mute.
+            self.muted.pop(key, None)
+        elif event.kind is RNETEventKind.ALL_ZONES_POWER:
+            self.muted.clear()
+        elif event.kind is RNETEventKind.REMOTE_KEY and event.key == REMOTE_MUTE:
+            self.muted[key] = not self.muted.get(key, False)
+        elif event.kind is RNETEventKind.CONTROLLER_RESTART:
+            for muted_key in [k for k in self.muted if k[0] == event.controller]:
+                del self.muted[muted_key]
+            for controller, zone in self.watched_zones:
+                if controller == event.controller:
+                    self._schedule_refresh(controller, zone)
+
+    def _track_zone_activity(self, frame: p.RNETFrame) -> None:
+        """Refresh watched zones that bus traffic shows may have changed."""
+        src, dst = frame.source, frame.target
+        if (
+            src.keypad == p.KEYPAD_CONTROLLER
+            and dst.controller < MAX_RNET_CONTROLLERS
+            and dst.zone < MAX_RNET_ZONES
+            and dst.keypad != p.KEYPAD_THIRD_PARTY
+        ):
+            # A controller updating a zone's keypads (display, power, ...).
+            self._schedule_refresh(dst.controller + 1, dst.zone + 1)
+        elif (
+            src.keypad < p.KEYPAD_THIRD_PARTY
+            and src.controller < MAX_RNET_CONTROLLERS
+            and src.zone < MAX_RNET_ZONES
+            and dst.keypad == p.KEYPAD_CONTROLLER
+            and frame.msg_type == p.MSG_EVENT
+        ):
+            # A keypad sending a button press to its controller.
+            self._schedule_refresh(src.controller + 1, src.zone + 1)
+        elif (
+            dst.controller == p.CONTROLLER_ALL_CONTROLLERS
+            and frame.msg_type == p.MSG_EVENT
+        ):
+            with contextlib.suppress(p.RNETProtocolError):
+                event = p.parse_event_message(frame.body)
+                if event.event_id == p.EVENT_ALL_ON_OFF:
+                    for controller, zone in self.watched_zones:
+                        self._schedule_refresh(controller, zone)
+
+    # ------------------------------------------------------------------
+    # Publishing: callbacks, watched zones and polling
+    # ------------------------------------------------------------------
+
+    async def register_state_update_callbacks(self, callback: StateCallback) -> None:
+        """Register state update callback.
+
+        The callback is awaited as ``callback(client, update)`` when a zone's
+        state or the connection changes.
+        """
+        self._state_update_callbacks.append(callback)
+
+    def unregister_state_update_callbacks(self, callback: StateCallback) -> None:
+        """Unregister state update callback."""
+        if callback in self._state_update_callbacks:
+            self._state_update_callbacks.remove(callback)
+
+    def clear_state_update_callbacks(self) -> None:
+        """Clear state update callbacks."""
+        self._state_update_callbacks.clear()
+
+    async def register_event_callbacks(self, callback: EventCallback) -> None:
+        """Register event callback.
+
+        The callback is awaited as ``callback(client, event)`` for each event
+        seen on the bus.
+        """
+        self._event_callbacks.append(callback)
+
+    def unregister_event_callbacks(self, callback: EventCallback) -> None:
+        """Unregister event callback."""
+        if callback in self._event_callbacks:
+            self._event_callbacks.remove(callback)
+
+    def clear_event_callbacks(self) -> None:
+        """Clear event callbacks."""
+        self._event_callbacks.clear()
+
+    def add_frame_listener(self, listener: FrameCallback) -> None:
+        """Receive every decoded packet on the bus (for tracing/debugging)."""
+        self._frame_listeners.append(listener)
+
+    def remove_frame_listener(self, listener: FrameCallback) -> None:
+        """Stop receiving decoded packets."""
+        if listener in self._frame_listeners:
+            self._frame_listeners.remove(listener)
+
+    def watch_zones(self, zones: Iterable[tuple[int, int]]) -> None:
+        """Keep these 1-based (controller, zone) pairs up to date."""
+        for controller, zone in zones:
+            self._validate_controller_zone(controller, zone)
+            self._watched.add((controller, zone))
+
+    @property
+    def watched_zones(self) -> list[tuple[int, int]]:
+        """Watched zones in sorted order."""
+        return sorted(self._watched)
+
+    async def refresh_zone(self, controller: int, zone: int) -> RNETZoneInfo:
+        """Read a zone's state, store it in ``zones`` and notify on change."""
+        info = await self.get_all_zone_info(controller, zone)
+        key = (controller, zone)
+        if self.zones.get(key) != info:
+            self.zones[key] = info
+            await self._notify_state(RNETUpdate(RNETUpdateKind.ZONE, *key))
+        return info
+
+    async def refresh_all(self) -> None:
+        """Refresh every watched zone."""
+        for controller, zone in self.watched_zones:
+            await self.refresh_zone(controller, zone)
+
+    async def start_polling(self, interval: float = 30.0) -> None:
+        """Also refresh all watched zones every ``interval`` seconds."""
+        await self.stop_polling()
+        self._poll_task = asyncio.create_task(
+            self._poll_loop(interval), name="rnet_poll"
+        )
+
+    async def stop_polling(self) -> None:
+        """Stop periodic polling."""
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poll_task
+            self._poll_task = None
+
+    async def _poll_loop(self, interval: float) -> None:
+        while True:
+            for controller, zone in self.watched_zones:
+                try:
+                    await self.refresh_zone(controller, zone)
+                except RussoundError as err:
+                    _LOGGER.debug(
+                        "Polling controller %s zone %s failed: %s",
+                        controller,
+                        zone,
+                        err,
+                    )
+            await asyncio.sleep(interval)
+
+    def _schedule_refresh(self, controller: int, zone: int) -> None:
+        """Refresh a watched zone soon, collapsing bursts into one request."""
+        key = (controller, zone)
+        if key not in self._watched:
+            return
+        if (timer := self._refresh_timers.pop(key, None)) is not None:
+            timer.cancel()
+        loop = asyncio.get_running_loop()
+        self._refresh_timers[key] = loop.call_later(
+            self.refresh_delay, self._start_refresh, key
+        )
+
+    def _start_refresh(self, key: tuple[int, int]) -> None:
+        self._refresh_timers.pop(key, None)
+        task = asyncio.create_task(self._safe_refresh(*key))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _safe_refresh(self, controller: int, zone: int) -> None:
+        try:
+            await self.refresh_zone(controller, zone)
+        except RussoundError as err:
+            _LOGGER.debug(
+                "Refreshing controller %s zone %s failed: %s", controller, zone, err
+            )
+
+    async def _notify_state(self, update: RNETUpdate) -> None:
+        """Call state update callbacks."""
+        await self._do_callbacks(self._state_update_callbacks, update)
+
+    async def _notify_event(self, event: RNETEvent) -> None:
+        """Call event callbacks."""
+        await self._do_callbacks(self._event_callbacks, event)
+
+    async def _do_callbacks(
+        self,
+        callbacks: Sequence[Callable[[RussoundRNETClient, Any], Awaitable[None]]],
+        arg: RNETUpdate | RNETEvent,
+    ) -> None:
+        if not callbacks:
+            return
+        results = await asyncio.gather(
+            *(callback(self, arg) for callback in list(callbacks)),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, Exception):
+                _LOGGER.error("RNET callback failed", exc_info=result)
 
     # ------------------------------------------------------------------
     # Writing
@@ -298,6 +618,7 @@ class RussoundRNETClient:
             timestamp=0x01 if power else 0x00,
             data=z,
         )
+        self._schedule_refresh(controller, zone)
 
     async def set_volume(self, controller: int, zone: int, volume: int) -> None:
         """Set volume (0–50; keypads display twice this value)."""
@@ -312,6 +633,7 @@ class RussoundRNETClient:
             timestamp=volume,
             data=z,
         )
+        self._schedule_refresh(controller, zone)
 
     async def select_source(self, controller: int, zone: int, source: int) -> None:
         """Select source (1-based)."""
@@ -325,6 +647,7 @@ class RussoundRNETClient:
             event_id=p.EVENT_SELECT_SOURCE,
             data=source - 1,
         )
+        self._schedule_refresh(controller, zone)
 
     async def set_all_zones_power(self, power: bool) -> None:
         """Turn all zones (that allow it) on or off on every controller."""
@@ -335,6 +658,8 @@ class RussoundRNETClient:
             event_id=p.EVENT_ALL_ON_OFF,
             timestamp=0x01 if power else 0x00,
         )
+        for controller, zone in self.watched_zones:
+            self._schedule_refresh(controller, zone)
 
     async def send_keypad_event(self, controller: int, zone: int, key: int) -> None:
         """Send a keypad button event (section 6.1) as if pressed in the zone."""
@@ -345,6 +670,7 @@ class RussoundRNETClient:
             path=(0x02, 0x00),
             event_id=key,
         )
+        self._schedule_refresh(controller, zone)
 
     async def send_remote_key(self, controller: int, zone: int, key: int) -> None:
         """Send a remote-control key code (section 6.2) for a zone."""
@@ -356,6 +682,7 @@ class RussoundRNETClient:
             event_id=p.EVENT_REMOTE_KEY_RELEASE,
             data=key,
         )
+        self._schedule_refresh(controller, zone)
 
     async def toggle_mute(self, controller: int, zone: int) -> None:
         """Toggle mute for a zone. RNET does not report mute state."""
@@ -494,6 +821,7 @@ class RussoundRNETClient:
             event_id=button,
             data=param + 1,
         )
+        self._schedule_refresh(controller, zone)
 
     # Mute (assumed state) -------------------------------------------------
 
@@ -533,6 +861,7 @@ class RussoundRNETClient:
                 body,
             )
         )
+        self._schedule_refresh(controller, zone)
 
     # ------------------------------------------------------------------
     # Validation helpers
