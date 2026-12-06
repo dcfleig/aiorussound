@@ -503,3 +503,13 @@ def custom_name_keypad_body(index: int, name: bytes) -> list[int]:
         0x00,
         *text,
     ]
+
+
+# Multi-field display IDs sent by satellite tuners (from the Elve driver).
+FIELD_TITLE = 0x01
+FIELD_ARTIST = 0x02
+FIELD_GENRE = 0x03
+FIELD_CHANNEL_NUMBER = 0x06
+FIELD_CHANNEL = 0x07  # "number:name", or just the name
+FIELD_ARTIST_ALT = 0x0D
+FIELD_TITLE_ALT = 0x0E

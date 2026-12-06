@@ -4,7 +4,7 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-config-write** (7 of 8).
+This branch: **rnet-satellite** (8 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
@@ -14,8 +14,8 @@ This branch: **rnet-config-write** (7 of 8).
 | 4 | `rnet-display-text` | keypad display text, background color |
 | 5 | `rnet-tuner` | internal tuner |
 | 6 | `rnet-config` | read configuration, discovery |
-| 7 | `rnet-config-write` (this branch) | write custom names |
-| 8 | `rnet-satellite` | satellite tuners |
+| 7 | `rnet-config-write` | write custom names |
+| 8 | `rnet-satellite` (this branch) | satellite tuners |
 
 ## Connection and protocol
 
@@ -114,8 +114,8 @@ This branch: **rnet-config-write** (7 of 8).
 
 ## Satellite tuners (XM/Sirius)
 
-- [ ] `satellite_category_up` / `satellite_category_down` / `satellite_select_category` _(rnet-satellite)_
-- [ ] `satellite_category_channel_up` / `satellite_category_channel_down` _(rnet-satellite)_
-- [ ] `satellite_select_channel(controller, channel, source)` _(rnet-satellite)_
-- [ ] `satellite[(controller, source)]` -> `SatelliteInfo` (channel number and name, title, artist, genre) _(rnet-satellite)_
+- [x] `satellite_category_up` / `satellite_category_down` / `satellite_select_category` _(rnet-satellite)_
+- [x] `satellite_category_channel_up` / `satellite_category_channel_down` _(rnet-satellite)_
+- [x] `satellite_select_channel(controller, channel, source)` _(rnet-satellite)_
+- [x] `satellite[(controller, source)]` -> `SatelliteInfo` (channel number and name, title, artist, genre) _(rnet-satellite)_
 - [ ] Verified with a live satellite tuner

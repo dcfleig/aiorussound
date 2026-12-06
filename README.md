@@ -112,6 +112,11 @@ controlled with the `tuner_*` methods, e.g.
 `await client.tuner_tune_frequency(1, "101.7")`. Station text broadcast by
 tuners is kept in `client.source_text[(controller, source)]`.
 
+Satellite (XM/Sirius) tuners on the RNET bus use the `satellite_*` methods
+(categories, category channels, direct channel entry). Their channel,
+title, artist and genre fields are kept in
+`client.satellite[(controller, source)]`.
+
 RNET has no documented way to read a controller's configuration. The client
 reads each controller's ten custom names (`await client.get_custom_names(1)`)
 and learns which name each source uses from the display updates controllers

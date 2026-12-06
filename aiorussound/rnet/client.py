@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
@@ -51,6 +52,7 @@ from aiorussound.rnet.models import (
     RNETUpdate,
     RNETUpdateKind,
     RNETZoneInfo,
+    SatelliteInfo,
     TunerBand,
 )
 from aiorussound.util import hex_dump
@@ -116,6 +118,12 @@ TUNER_DISTANT = 0x43
 TUNER_SCAN = 0x46
 TUNER_FM = 0x49
 TUNER_AM = 0x4A
+# Satellite (XM/Sirius) tuners.
+TUNER_CATEGORY_SELECT = 0x4D
+TUNER_CATEGORY_UP = 0x54
+TUNER_CATEGORY_DOWN = 0x55
+TUNER_CATEGORY_CHANNEL_UP = 0x58
+TUNER_CATEGORY_CHANNEL_DOWN = 0x59
 
 # Zone parameter numbers used in Set Data paths (section 8).
 PARAM_BASS = 0x00
@@ -170,6 +178,8 @@ class RussoundRNETClient:
         # Latest text broadcast by tuners, keyed by 1-based (controller, source).
         self.source_text: dict[tuple[int, int], str] = {}
         self.source_fields: dict[tuple[int, int], dict[int, str]] = {}
+        # Satellite tuner now-playing info, keyed like ``source_fields``.
+        self.satellite: dict[tuple[int, int], SatelliteInfo] = {}
         # Controller configuration, keyed by 1-based controller.
         self.custom_names: dict[int, list[str]] = {}
         # Source name indexes learned from keypad display traffic,
@@ -386,6 +396,9 @@ class RussoundRNETClient:
             if fields.get(field_id) == text:
                 return
             fields[field_id] = text
+            _update_satellite(
+                self.satellite.setdefault(key, SatelliteInfo()), field_id, text
+            )
         await self._notify_state(
             RNETUpdate(RNETUpdateKind.SOURCE_TEXT, key[0], source=key[1])
         )
@@ -1414,6 +1427,48 @@ class RussoundRNETClient:
         return result
 
     # ------------------------------------------------------------------
+    # Satellite (XM/Sirius) tuners
+    # ------------------------------------------------------------------
+
+    async def satellite_category_up(self, controller: int, source: int) -> None:
+        """Next category."""
+        await self.tuner_command(controller, TUNER_CATEGORY_UP, source)
+
+    async def satellite_category_down(self, controller: int, source: int) -> None:
+        """Previous category."""
+        await self.tuner_command(controller, TUNER_CATEGORY_DOWN, source)
+
+    async def satellite_select_category(
+        self, controller: int, category: int, source: int
+    ) -> None:
+        """Select a category by number."""
+        if not 0 < category < 1000:
+            raise ValueError("Category must be 1–999")
+        await self.tuner_command(controller, TUNER_CATEGORY_SELECT, source)
+        for digit in str(category):
+            await self.tuner_command(controller, TUNER_DIGITS[digit], source)
+
+    async def satellite_category_channel_up(self, controller: int, source: int) -> None:
+        """Next channel in the current category."""
+        await self.tuner_command(controller, TUNER_CATEGORY_CHANNEL_UP, source)
+
+    async def satellite_category_channel_down(
+        self, controller: int, source: int
+    ) -> None:
+        """Previous channel in the current category."""
+        await self.tuner_command(controller, TUNER_CATEGORY_CHANNEL_DOWN, source)
+
+    async def satellite_select_channel(
+        self, controller: int, channel: int, source: int
+    ) -> None:
+        """Tune a channel number directly."""
+        if not 0 <= channel < 1000:
+            raise ValueError("Channel must be 0–999")
+        await self.tuner_command(controller, TUNER_DIRECT_TUNE, source)
+        for digit in str(channel):
+            await self.tuner_command(controller, TUNER_DIGITS[digit], source)
+
+    # ------------------------------------------------------------------
     # Validation helpers
     # ------------------------------------------------------------------
 
@@ -1444,3 +1499,29 @@ def _flash_time(seconds: float) -> int:
     if not 0 <= seconds <= 655.35:
         raise ValueError("flash_seconds must be 0..655.35")
     return round(seconds * 100)
+
+
+def _channel_number(text: str) -> str:
+    """'XM034' -> '34'."""
+    return re.sub(r"^XM0*", "", text.strip()).strip()
+
+
+def _update_satellite(info: SatelliteInfo, field_id: int, text: str) -> None:
+    """Apply one multi-field display message to a tuner's now-playing info."""
+    if field_id in (p.FIELD_TITLE, p.FIELD_TITLE_ALT):
+        info.title = text
+    elif field_id in (p.FIELD_ARTIST, p.FIELD_ARTIST_ALT):
+        info.artist = text
+    elif field_id == p.FIELD_GENRE:
+        info.genre = text
+    elif field_id == p.FIELD_CHANNEL_NUMBER:
+        # A dash means digits are still being entered; keep the old number.
+        if "-" not in text:
+            info.channel_number = _channel_number(text.split(":", 1)[0])
+    elif field_id == p.FIELD_CHANNEL:
+        if ":" in text:
+            number, name = text.split(":", 1)
+            info.channel_number = _channel_number(number)
+            info.channel_name = name.strip()
+        else:
+            info.channel_name = text

@@ -180,3 +180,14 @@ class RNETDiscovery:
     controllers: list[int] = field(default_factory=list)
     zones: list[tuple[int, int]] = field(default_factory=list)  # (controller, zone)
     tuners: list[tuple[int, int]] = field(default_factory=list)  # (controller, source)
+
+
+@dataclass(slots=True)
+class SatelliteInfo:
+    """What a satellite (XM/Sirius) tuner is playing, from its display fields."""
+
+    channel_number: str = ""
+    channel_name: str = ""
+    title: str = ""
+    artist: str = ""
+    genre: str = ""

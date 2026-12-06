@@ -12,6 +12,7 @@ __all__ = [
     "RNETUpdateKind",
     "RNETZoneInfo",
     "RussoundRNETClient",
+    "SatelliteInfo",
     "TunerBand",
 ]
 
@@ -27,5 +28,6 @@ from .models import (
     RNETUpdate,
     RNETUpdateKind,
     RNETZoneInfo,
+    SatelliteInfo,
     TunerBand,
 )
