@@ -296,3 +296,35 @@ def set_data_body(path: Iterable[int], data: Iterable[int]) -> list[int]:
         len(payload) >> 8,
         *payload,
     ]
+
+
+DISPLAY_TEXT_LENGTH = 12
+DISPLAY_SOURCE_BROADCAST = 0x10
+
+
+def display_text_body(text: str, first_byte: int, flash_time: int) -> list[int]:
+    """Build the Set Data body for a keypad text message (spec section 9).
+
+    ``first_byte`` is the alignment (0 = centered, 1 = left) or, for source
+    broadcasts, ``0x10 | source_index``. ``flash_time`` is in 10 ms units
+    (0 = show until replaced). Text is ASCII, cut to 12 characters and
+    NUL-terminated.
+    """
+    if not 0 <= flash_time <= 0xFFFF:
+        raise ValueError("flash_time must be 0..65535 (10 ms units)")
+    encoded = text.encode("ascii", errors="replace")[:DISPLAY_TEXT_LENGTH]
+    payload = [
+        first_byte,
+        flash_time & 0xFF,
+        flash_time >> 8,
+        *encoded.ljust(DISPLAY_TEXT_LENGTH + 1, b"\x00"),
+    ]
+    return set_data_body((0x01, 0x01), payload)
+
+
+def parse_display_text(data: bytes) -> tuple[int, str]:
+    """Split keypad text message data into (first byte, text)."""
+    if len(data) < 4:
+        raise RNETProtocolError("Display text message too short")
+    text = data[3:].split(b"\x00", 1)[0]
+    return data[0], text.decode("ascii", errors="replace").strip()

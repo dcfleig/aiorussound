@@ -596,3 +596,63 @@ async def test_connection_loss_notifies(client: RussoundRNETClient) -> None:
     handler.reader.feed_eof()
     await asyncio.sleep(0.02)
     assert updates == [RNETUpdate(RNETUpdateKind.CONNECTION)]
+
+
+# --- keypad text ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_display_text_all_keypads(client: RussoundRNETClient) -> None:
+    """Display text all keypads."""
+    handler = handler_of(client)
+    await client.display_text("Hi There", flash_seconds=3, left_align=True)
+    # spec 9.1 layout; payload as in the "Reading RNET" example (flash 300)
+    assert handler.sent[0][:-2] == h(
+        "F0 7F 00 00 00 00 70 00 02 01 01 00 00 00 01 00 10 00 01 2C 01 "
+        "48 69 20 54 68 65 72 65 00 00 00 00 00"
+    )
+
+
+@pytest.mark.asyncio
+async def test_display_text_zone_and_truncation(client: RussoundRNETClient) -> None:
+    """Display text zone and truncation."""
+    handler = handler_of(client)
+    await client.display_text("Dinner is ready!", 2, 4)
+    frame = p.decode(handler.sent[0])
+    assert frame.target == p.DeviceId(1, 3, 0x7D)  # all keypads in zone
+    data = p.parse_data_message(frame.body).data
+    assert data == b"\x00\x00\x00Dinner is re\x00"
+
+
+@pytest.mark.asyncio
+async def test_display_source_text(client: RussoundRNETClient) -> None:
+    """Display source text."""
+    handler = handler_of(client)
+    await client.display_source_text(3, "102.9MHz FM")
+    # spec "Reading RNET" source descriptive text example, from our device ID
+    assert handler.sent[0][:-2] == h(
+        "F0 7F 00 79 00 00 70 00 02 01 01 00 00 00 01 00 10 00 12 00 00 "
+        "31 30 32 2E 39 4D 48 7A 20 46 4D 00 00"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flash_time_needs_escaping(client: RussoundRNETClient) -> None:
+    """Flash time needs escaping."""
+    handler = handler_of(client)
+    await client.display_text("x", flash_seconds=1.5)  # 150 = 0x96
+    assert h("F1 69") in handler.sent[0]
+    assert p.parse_data_message(p.decode(handler.sent[0]).body).data[1] == 0x96
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"controller": 1}, {"zone": 1}, {"flash_seconds": -1}, {"flash_seconds": 700}],
+)
+@pytest.mark.asyncio
+async def test_display_text_validates(
+    client: RussoundRNETClient, kwargs: dict[str, float]
+) -> None:
+    """Display text validates."""
+    with pytest.raises(ValueError):
+        await client.display_text("x", **kwargs)  # type: ignore[arg-type]

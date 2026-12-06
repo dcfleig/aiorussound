@@ -1,6 +1,7 @@
 """Russound RNET protocol support (CAM 6.6, CAV 6.6, CAA66, CAS44)."""
 
 __all__ = [
+    "BackgroundColor",
     "PartyMode",
     "RNETEvent",
     "RNETEventKind",
@@ -16,6 +17,7 @@ from aiorussound.exceptions import RNETProtocolError, RNETTimeoutError
 
 from .client import RussoundRNETClient
 from .models import (
+    BackgroundColor,
     PartyMode,
     RNETEvent,
     RNETEventKind,

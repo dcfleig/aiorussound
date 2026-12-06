@@ -4,14 +4,14 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-events** (3 of 8).
+This branch: **rnet-display-text** (4 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
 | 1 | `rnet-harden` | framing, acks, request handling |
 | 2 | `rnet-zone-commands` | remaining zone commands, mute |
-| 3 | `rnet-events` (this branch) | events and live state |
-| 4 | `rnet-display-text` | keypad display text, background color |
+| 3 | `rnet-events` | events and live state |
+| 4 | `rnet-display-text` (this branch) | keypad display text, background color |
 | 5 | `rnet-tuner` | internal tuner |
 | 6 | `rnet-config` | read configuration, discovery |
 | 7 | `rnet-config-write` | write custom names |
@@ -71,17 +71,17 @@ This branch: **rnet-events** (3 of 8).
 - [ ] Update `SOURCE_TEXT`: tuner station text changed _(rnet-tuner)_
 - [ ] Update `SOURCE_NAME`: a source's name was learned _(rnet-config)_
 - [ ] Update `CUSTOM_NAMES`: a controller's custom names were read or changed _(rnet-config)_
-- [ ] Update `ZONE_TEXT`: text shown on a zone's keypads changed _(rnet-display-text)_
+- [x] Update `ZONE_TEXT`: text shown on a zone's keypads changed _(rnet-display-text)_
 - [ ] Events 0x05, 0xD4 and 0xD5 seen on live hardware (taken from the Elve driver)
 - [ ] Automatic reconnect after connection loss (left to the caller)
 - [ ] Verified live on controller 2 keypads
 
 ## Keypad display text
 
-- [ ] `display_text(text, controller=None, zone=None, flash_seconds=0, left_align=False)`: all keypads or one zone _(rnet-display-text)_
-- [ ] `display_source_text(source, text, flash_seconds=0)`: keypads of zones on a source _(rnet-display-text)_
-- [ ] `set_background_color(controller, zone, BackgroundColor)` / `toggle_background_color` (spec 8.9) _(rnet-display-text)_
-- [ ] `zone_text[(controller, zone)]`: last text shown on each zone's keypads (from the bus and our own messages) _(rnet-display-text)_
+- [x] `display_text(text, controller=None, zone=None, flash_seconds=0, left_align=False)`: all keypads or one zone _(rnet-display-text)_
+- [x] `display_source_text(source, text, flash_seconds=0)`: keypads of zones on a source _(rnet-display-text)_
+- [x] `set_background_color(controller, zone, BackgroundColor)` / `toggle_background_color` (spec 8.9) _(rnet-display-text)_
+- [x] `zone_text[(controller, zone)]`: last text shown on each zone's keypads (from the bus and our own messages) _(rnet-display-text)_
 - [ ] Tuner station text also updates `zone_text` for zones on that source _(rnet-tuner)_
 - [ ] Text to one specific keypad ID
 

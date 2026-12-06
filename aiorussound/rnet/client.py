@@ -42,6 +42,7 @@ from aiorussound.const import (
 from aiorussound.exceptions import RNETTimeoutError, RussoundError
 from aiorussound.rnet import protocol as p
 from aiorussound.rnet.models import (
+    BackgroundColor,
     PartyMode,
     RNETEvent,
     RNETEventKind,
@@ -80,6 +81,7 @@ PARAM_TREBLE = 0x01
 PARAM_LOUDNESS = 0x02
 PARAM_BALANCE = 0x03
 PARAM_TURN_ON_VOLUME = 0x04
+PARAM_BACKGROUND_COLOR = 0x05
 PARAM_DO_NOT_DISTURB = 0x06
 PARAM_PARTY_MODE = 0x07
 
@@ -121,6 +123,8 @@ class RussoundRNETClient:
 
         # Latest zone state, keyed by 1-based (controller, zone).
         self.zones: dict[tuple[int, int], RNETZoneInfo] = {}
+        # Last text shown on each zone's keypads, keyed like ``zones``.
+        self.zone_text: dict[tuple[int, int], str] = {}
 
         self._watched: set[tuple[int, int]] = set()
         self._state_update_callbacks: list[StateCallback] = []
@@ -249,6 +253,8 @@ class RussoundRNETClient:
                 self._resolve_pending(frame)
             return
 
+        if frame.msg_type == p.MSG_SET_DATA:
+            await self._handle_display_text(frame)
         if frame.msg_type == p.MSG_EVENT:
             event = self._decode_event(frame)
             if event is not None:
@@ -864,6 +870,107 @@ class RussoundRNETClient:
         self._schedule_refresh(controller, zone)
 
     # ------------------------------------------------------------------
+    # Keypad text display (section 9)
+    # ------------------------------------------------------------------
+
+    async def display_text(
+        self,
+        text: str,
+        controller: int | None = None,
+        zone: int | None = None,
+        *,
+        flash_seconds: float = 0,
+        left_align: bool = False,
+    ) -> None:
+        """Show text on keypads.
+
+        With ``controller`` and ``zone`` the text goes to that zone's keypads,
+        otherwise to every keypad in the system. ``flash_seconds`` limits how
+        long it shows (0 keeps it until the display changes). Keypads show 12
+        ASCII characters; longer text is cut.
+        """
+        if (controller is None) != (zone is None):
+            raise ValueError("Pass both controller and zone, or neither")
+        if controller is not None and zone is not None:
+            c, z = self._validate_controller_zone(controller, zone)
+            target = p.DeviceId(c, z, p.KEYPAD_ALL_ON_ZONE)
+            zones = [(controller, zone)]
+        else:
+            target = p.DeviceId(p.CONTROLLER_ALL_KEYPADS, 0x00, 0x00)
+            zones = sorted({*self._watched, *self.zones, *self.zone_text})
+        body = p.display_text_body(
+            text, 0x01 if left_align else 0x00, _flash_time(flash_seconds)
+        )
+        await self._write(p.encode(target, self._sender(), p.MSG_SET_DATA, body))
+        shown = text.encode("ascii", errors="replace")[: p.DISPLAY_TEXT_LENGTH]
+        for key in zones:
+            await self._set_zone_text(*key, shown.decode("ascii").strip())
+
+    async def display_source_text(
+        self, source: int, text: str, *, flash_seconds: float = 0
+    ) -> None:
+        """Show text on the keypads of every zone listening to ``source``.
+
+        This is the "source descriptive text" message tuners use for the
+        station name; use it for e.g. the current track on a source.
+        """
+        if not 1 <= source <= MAX_RNET_SOURCES:
+            raise ValueError(f"Source must be 1–{MAX_RNET_SOURCES}")
+        body = p.display_text_body(
+            text,
+            p.DISPLAY_SOURCE_BROADCAST | (source - 1),
+            _flash_time(flash_seconds),
+        )
+        await self._write(
+            p.encode(
+                p.DeviceId(p.CONTROLLER_ALL_KEYPADS, 0x00, p.KEYPAD_SOURCE_BROADCAST),
+                self._sender(),
+                p.MSG_SET_DATA,
+                body,
+            )
+        )
+        shown = text.encode("ascii", errors="replace")[: p.DISPLAY_TEXT_LENGTH]
+        for key, info in list(self.zones.items()):
+            if info.power and info.source == source:
+                await self._set_zone_text(*key, shown.decode("ascii").strip())
+
+    async def set_background_color(
+        self, controller: int, zone: int, color: BackgroundColor | str
+    ) -> None:
+        """Set the zone's keypad backlight to off, amber or green (spec 8.9)."""
+        value = {
+            BackgroundColor.OFF: 0,
+            BackgroundColor.AMBER: 1,
+            BackgroundColor.GREEN: 2,
+        }[BackgroundColor(color)]
+        await self._set_zone_data(controller, zone, PARAM_BACKGROUND_COLOR, value)
+
+    async def toggle_background_color(self, controller: int, zone: int) -> None:
+        """Step the zone's keypad backlight through off, amber and green."""
+        await self._step_zone_param(controller, zone, PARAM_BACKGROUND_COLOR, STEP_PLUS)
+
+    async def _handle_display_text(self, frame: p.RNETFrame) -> None:
+        """Remember text a controller or device sends to a zone's keypads."""
+        dst = frame.target
+        if not (dst.controller < MAX_RNET_CONTROLLERS and dst.zone < MAX_RNET_ZONES):
+            return
+        try:
+            message = p.parse_data_message(frame.body)
+            if message.target_path != (0x01, 0x01):
+                return
+            first, text = p.parse_display_text(message.data)
+        except p.RNETProtocolError:
+            return
+        if first & 0xF0 == 0:  # direct text, not a source broadcast
+            await self._set_zone_text(dst.controller + 1, dst.zone + 1, text)
+
+    async def _set_zone_text(self, controller: int, zone: int, text: str) -> None:
+        key = (controller, zone)
+        if self.zone_text.get(key) != text:
+            self.zone_text[key] = text
+            await self._notify_state(RNETUpdate(RNETUpdateKind.ZONE_TEXT, *key))
+
+    # ------------------------------------------------------------------
     # Validation helpers
     # ------------------------------------------------------------------
 
@@ -888,3 +995,9 @@ def _tone(value: int) -> int:
     if not -10 <= value <= 10:
         raise ValueError("Value must be -10..+10")
     return value + 10
+
+
+def _flash_time(seconds: float) -> int:
+    if not 0 <= seconds <= 655.35:
+        raise ValueError("flash_seconds must be 0..655.35")
+    return round(seconds * 100)

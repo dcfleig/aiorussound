@@ -97,11 +97,20 @@ class PartyMode(StrEnum):
     MASTER = "master"
 
 
+class BackgroundColor(StrEnum):
+    """Keypad backlight color (spec 8.9)."""
+
+    OFF = "off"
+    AMBER = "amber"
+    GREEN = "green"
+
+
 class RNETUpdateKind(StrEnum):
     """What changed in an :class:`RNETUpdate`."""
 
     ZONE = "zone"
     CONNECTION = "connection"
+    ZONE_TEXT = "zone_text"  # text shown on a zone's keypads changed
 
 
 @dataclass(frozen=True, slots=True)
