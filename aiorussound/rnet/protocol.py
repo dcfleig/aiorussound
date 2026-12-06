@@ -29,6 +29,7 @@ MSG_SET_DATA = 0x00
 MSG_REQUEST_DATA = 0x01
 MSG_HANDSHAKE = 0x02
 MSG_EVENT = 0x05
+MSG_RENDERED_DISPLAY = 0x06
 
 HANDSHAKE_DATA = 0x02
 HANDSHAKE_EVENT = 0x06
@@ -54,6 +55,89 @@ EVENT_DEVICE_RESTART = 0x0155
 EVENT_KEYPAD_SETUP = 0x05  # a keypad entered setup mode (timestamp = option)
 EVENT_CONTROLLER_RESTART = 0xD4  # a controller restarted
 EVENT_DO_NOT_DISTURB = 0xD5  # a zone's DND changed (timestamp bit 0 = on)
+
+# Rendered display messages ("Reading RNET" tech tip, section 2).
+RENDER_SOURCE_NAME = 0x05
+
+# DISPLAYSTRINGS_sourceNames: the names a controller can give a source.
+# Indexes 73-82 refer to the controller's ten custom names.
+SOURCE_NAMES = (
+    "Aux 1",
+    "Aux 2",
+    "Aux",
+    "Blues",
+    "Cable 1",
+    "Cable 2",
+    "Cable 3",
+    "Cable",
+    "CD Changer",
+    "CD Changer 1",
+    "CD Changer 2",
+    "CD Changer 3",
+    "CD Player",
+    "CD Player 1",
+    "CD Player 2",
+    "CD Player 3",
+    "Classical",
+    "Computer",
+    "Country",
+    "Dance Music",
+    "Digtl Cable",
+    "DSS Receiver",
+    "DSS 1",
+    "DSS 2",
+    "DSS 3",
+    "DVD Changer",
+    "DVD Changr 1",
+    "DVD Changr 2",
+    "DVD Changr 3",
+    "DVD Player",
+    "DVD Player 1",
+    "DVD Player 2",
+    "DVD Player 3",
+    "Front Door",
+    "IntrnetRadio",
+    "Jazz",
+    "Laser Disk",
+    "Media Server",
+    "Mini Disk",
+    "Mood Music",
+    "MorningMusic",
+    "MP3",
+    "Oldies",
+    "Pop",
+    "Rear Door",
+    "Religious",
+    "ReplayTV",
+    "Rock",
+    "Satellite",
+    "Satellite 1",
+    "Satellite 2",
+    "Satellite 3",
+    "Special",
+    "Tape",
+    "Tape 1",
+    "Tape 2",
+    "TIVO",
+    "Tuner 1",
+    "Tuner 2",
+    "Tuner 3",
+    "Tuner",
+    "TV",
+    "VCR",
+    "VCR 1",
+    "VCR 2",
+    "Source 1",
+    "Source 2",
+    "Source 3",
+    "Source 4",
+    "Source 5",
+    "Source 6",
+    "Source 7",
+    "Source 8",
+)
+CUSTOM_NAME_BASE = 73
+CUSTOM_NAME_COUNT = 10
 
 
 class DeviceId(NamedTuple):
@@ -350,3 +434,28 @@ def parse_source_text(data: bytes) -> tuple[int, int, int | None, str] | None:
         return None
     text = data[3:].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
     return display_type, source_index, field_id, text
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedDisplay:
+    """A rendered display message (type 0x06) sent to keypads."""
+
+    value: int  # 16-bit value; for source names: low = name index, high = source
+    flash_time: int
+    render_type: int
+
+
+def parse_rendered_display(body: bytes) -> RenderedDisplay:
+    """Parse the body of a rendered display message."""
+    if len(body) < 5:
+        raise RNETProtocolError(f"Truncated rendered display: {body.hex(' ')}")
+    return RenderedDisplay(
+        value=body[0] | (body[1] << 8),
+        flash_time=body[2] | (body[3] << 8),
+        render_type=body[4],
+    )
+
+
+def parse_custom_name(data: bytes) -> str:
+    """Decode a custom name: ASCII up to the first NUL (later bytes are stale)."""
+    return data.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()

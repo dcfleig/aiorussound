@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -110,6 +110,8 @@ class RNETUpdateKind(StrEnum):
 
     ZONE = "zone"
     SOURCE_TEXT = "source_text"
+    SOURCE_NAME = "source_name"
+    CUSTOM_NAMES = "custom_names"
     CONNECTION = "connection"
     ZONE_TEXT = "zone_text"  # text shown on a zone's keypads changed
 
@@ -122,6 +124,9 @@ class RNETUpdate:
     state is in ``RussoundRNETClient.zones[(controller, zone)]``. For
     ``SOURCE_TEXT`` updates ``controller`` and ``source`` are set and the text
     is in ``RussoundRNETClient.source_text`` / ``source_fields``.
+    ``SOURCE_NAME`` updates set ``controller`` and ``source``
+    (``RussoundRNETClient.source_name()``); ``CUSTOM_NAMES`` updates set
+    ``controller`` (``RussoundRNETClient.custom_names``).
     """
 
     kind: RNETUpdateKind
@@ -166,3 +171,12 @@ class TunerBand(StrEnum):
 
     AM = "am"
     FM = "fm"
+
+
+@dataclass(slots=True)
+class RNETDiscovery:
+    """What :meth:`RussoundRNETClient.discover` found (all 1-based)."""
+
+    controllers: list[int] = field(default_factory=list)
+    zones: list[tuple[int, int]] = field(default_factory=list)  # (controller, zone)
+    tuners: list[tuple[int, int]] = field(default_factory=list)  # (controller, source)

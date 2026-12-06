@@ -758,3 +758,146 @@ async def test_tuner_text_is_tracked(client: RussoundRNETClient) -> None:
         RNETUpdate(RNETUpdateKind.SOURCE_TEXT, 1, source=3),
     ]
     assert handler.sent == []  # broadcasts are not acknowledged
+
+
+# --- controller configuration ---------------------------------------------------
+
+
+def data_reply(
+    controller: int, path: tuple[int, ...], data: bytes, n: int = 0, count: int = 1
+) -> str:
+    """A controller's Set Data reply to one of our requests."""
+    body = [0x00, len(path), *path, n, 0, count, 0, len(data), 0, *data]
+    return p.encode(
+        p.DeviceId(0, 0, 0x70), p.DeviceId(controller, 0, 0x7F), p.MSG_SET_DATA, body
+    ).hex()
+
+
+CUSTOM_NAMES_C1 = [
+    "Home Theater", "ChromeCast", "None", "Jackson BR", "Katie BR",
+    "Master Bath", "AirTunes/BT", "Home Theater", "CustomName9", "CustomName10",
+]  # fmt: skip
+
+
+async def answer_requests(
+    handler: FakeHandler, replies: dict[bytes, list[str]]
+) -> None:
+    """Answer each Request Data we send, keyed by its body."""
+    answered = 0
+    while True:
+        await asyncio.sleep(0.002)
+        for raw in handler.sent[answered:]:
+            answered += 1
+            frame = p.decode(raw)
+            if frame.msg_type == p.MSG_REQUEST_DATA:
+                for packet in replies.get(frame.body, []):
+                    handler.feed(packet)
+
+
+@pytest.mark.asyncio
+async def test_get_custom_names(client: RussoundRNETClient) -> None:
+    """Get custom names."""
+    handler = handler_of(client)
+    replies = {}
+    for n, name in enumerate(CUSTOM_NAMES_C1):
+        path = (4, 3, 0, n)
+        # captured layout: 20 bytes, NUL-terminated, stale bytes, ends 84 66
+        data = name.encode().ljust(18, b"\x00") + h("84 66")
+        replies[bytes(p.request_body(path))] = [data_reply(0, path, data)]
+    responder = asyncio.create_task(answer_requests(handler, replies))
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    try:
+        assert await client.get_custom_names(1) == CUSTOM_NAMES_C1
+    finally:
+        responder.cancel()
+    assert client.custom_names[1] == CUSTOM_NAMES_C1
+    assert updates == [RNETUpdate(RNETUpdateKind.CUSTOM_NAMES, 1)]
+    first = p.decode(handler.sent[0])
+    assert first.body == h("04 04 03 00 00 00 00")
+
+
+@pytest.mark.asyncio
+async def test_custom_name_ignores_stale_bytes() -> None:
+    """Custom name ignores stale bytes."""
+    assert p.parse_custom_name(h("4E 6F 6E 65 00 74 75 6E 65 73 00 84 66")) == "None"
+
+
+@pytest.mark.asyncio
+async def test_multi_packet_reply_is_joined(client: RussoundRNETClient) -> None:
+    """Multi packet reply is joined."""
+    handler = handler_of(client)
+    path = (4, 6)
+    task = asyncio.create_task(client._request(0, path))
+    await wait_for_writes(handler, 1)
+    for n in (0, 2, 1, 3):  # out of order on purpose
+        handler.feed(data_reply(0, path, bytes([n] * 3), n=n, count=4))
+    message = await task
+    assert message.data == h("00 00 00 01 01 01 02 02 02 03 03 03")
+    await wait_for_writes(handler, 5)  # every packet is acknowledged
+    assert all(raw[7] == p.MSG_HANDSHAKE for raw in handler.sent[1:])
+
+
+@pytest.mark.asyncio
+async def test_source_names_learned_from_keypad_displays(
+    client: RussoundRNETClient,
+) -> None:
+    """Source names learned from keypad displays."""
+    handler = handler_of(client)
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    # captured: controller 2 shows custom name 6 for source 3 and custom name 5
+    # for source 2 on zone keypads
+    handler.feed("F0 01 01 7D 01 00 7F 06 4E 02 00 00 05 57 F7")
+    handler.feed("F0 01 00 7D 01 00 7F 06 4D 01 00 00 05 54 F7")
+    # controller 1, source 1 named "Tuner 1" (index 57)
+    handler.feed(
+        p.encode(
+            p.DeviceId(0, 0, 0x7D),
+            p.DeviceId(0, 0, 0x7F),
+            p.MSG_RENDERED_DISPLAY,
+            [57, 0, 0, 0, p.RENDER_SOURCE_NAME],
+        ).hex()
+    )
+    await asyncio.sleep(0.02)
+    assert client.source_names == {
+        (2, 3): "Custom Name 6",
+        (2, 2): "Custom Name 5",
+        (1, 1): "Tuner 1",
+    }
+    client.custom_names[2] = [f"Name {n}" for n in range(1, 11)]
+    assert client.source_name(2, 3) == "Name 6"
+    assert client.source_name(2, 4) is None
+    assert updates == [
+        RNETUpdate(RNETUpdateKind.SOURCE_NAME, 2, source=3),
+        RNETUpdate(RNETUpdateKind.SOURCE_NAME, 2, source=2),
+        RNETUpdate(RNETUpdateKind.SOURCE_NAME, 1, source=1),
+    ]
+
+
+def test_source_name_table() -> None:
+    """Source name table."""
+    assert len(p.SOURCE_NAMES) == p.CUSTOM_NAME_BASE
+    assert p.SOURCE_NAMES[0] == "Aux 1"
+    assert p.SOURCE_NAMES[47] == "Rock"
+    assert p.SOURCE_NAMES[72] == "Source 8"
+
+
+@pytest.mark.asyncio
+async def test_source_names_from_live_capture(client: RussoundRNETClient) -> None:
+    """Source names from live capture."""
+    handler = handler_of(client)
+    client.custom_names[1] = CUSTOM_NAMES_C1
+    # captured from controller 1 (CAM6.6T) as zone 2 changed source
+    handler.feed("F0 00 01 7D 00 00 7F 06 3C 00 00 00 05 41 F7")  # 60 = Tuner
+    handler.feed("F0 00 01 7D 00 00 7F 06 4F 01 00 00 05 55 F7")  # custom 7
+    handler.feed("F0 00 01 7D 00 00 7F 06 49 02 00 00 05 50 F7")  # custom 1
+    # volume and key-name renders are not source names
+    handler.feed("F0 00 01 7D 00 00 7F 06 0E 00 F1 6F 01 10 00 F7")
+    handler.feed("F0 00 01 00 00 00 7F 06 27 00 46 00 09 79 F7")
+    await asyncio.sleep(0.02)
+    assert client.source_names == {
+        (1, 1): "Tuner",
+        (1, 2): "AirTunes/BT",
+        (1, 3): "Home Theater",
+    }

@@ -35,6 +35,7 @@ from aiorussound.const import (
     MAX_RNET_CONTROLLERS,
     MAX_RNET_SOURCES,
     MAX_RNET_ZONES,
+    RNET_DISCOVERY_TIMEOUT,
     RNET_REFRESH_DELAY,
     RNET_SEND_INTERVAL,
     RNET_TIMEOUT,
@@ -44,6 +45,7 @@ from aiorussound.rnet import protocol as p
 from aiorussound.rnet.models import (
     BackgroundColor,
     PartyMode,
+    RNETDiscovery,
     RNETEvent,
     RNETEventKind,
     RNETUpdate,
@@ -55,6 +57,8 @@ from aiorussound.util import hex_dump
 
 _LOGGER = logging.getLogger(__package__)
 
+# Indexes into SOURCE_NAMES that mean a tuner ("Satellite*", "Tuner*").
+TUNER_SOURCE_NAMES = frozenset((48, 49, 50, 51, 57, 58, 59, 60))
 DEFAULT_SOURCES = (1, 2, 3, 4, 5, 6)  # a CAM 6.6 has six sources
 
 # Keypad events (section 6.1).
@@ -166,6 +170,12 @@ class RussoundRNETClient:
         # Latest text broadcast by tuners, keyed by 1-based (controller, source).
         self.source_text: dict[tuple[int, int], str] = {}
         self.source_fields: dict[tuple[int, int], dict[int, str]] = {}
+        # Controller configuration, keyed by 1-based controller.
+        self.custom_names: dict[int, list[str]] = {}
+        # Source name indexes learned from keypad display traffic,
+        # keyed by 1-based (controller, source).
+        self._source_name_index: dict[tuple[int, int], int] = {}
+        self._partial: dict[tuple[int, tuple[int, ...]], dict[int, bytes]] = {}
 
         self._watched: set[tuple[int, int]] = set()
         self._state_update_callbacks: list[StateCallback] = []
@@ -301,6 +311,12 @@ class RussoundRNETClient:
             await self._handle_source_text(frame)
             return
 
+        if (
+            frame.msg_type == p.MSG_RENDERED_DISPLAY
+            and frame.source.keypad == p.KEYPAD_CONTROLLER
+        ):
+            await self._handle_rendered_display(frame)
+
         if frame.msg_type == p.MSG_SET_DATA:
             await self._handle_display_text(frame)
         if frame.msg_type == p.MSG_EVENT:
@@ -326,8 +342,24 @@ class RussoundRNETClient:
         # Replies carry the requested path as their *source* path.
         key = (frame.source.controller, message.source_path)
         future = self._pending.get(key)
-        if future is not None and not future.done():
-            future.set_result(message)
+        if future is None or future.done():
+            return
+        if message.packet_count > 1:
+            # Long values arrive as several packets; each one is acknowledged
+            # and the data is joined once all have arrived.
+            parts = self._partial.setdefault(key, {})
+            parts[message.packet_number] = message.data
+            if len(parts) < message.packet_count:
+                return
+            del self._partial[key]
+            message = p.DataMessage(
+                message.target_path,
+                message.source_path,
+                0,
+                message.packet_count,
+                b"".join(parts[n] for n in sorted(parts)),
+            )
+        future.set_result(message)
 
     def _fail_pending(self, err: Exception) -> None:
         for future in self._pending.values():
@@ -361,6 +393,23 @@ class RussoundRNETClient:
         for (controller, zone), info in list(self.zones.items()):
             if controller == key[0] and info.power and info.source == key[1]:
                 await self._set_zone_text(controller, zone, text)
+
+    async def _handle_rendered_display(self, frame: p.RNETFrame) -> None:
+        """Learn source names from the controller's keypad display updates."""
+        try:
+            display = p.parse_rendered_display(frame.body)
+        except p.RNETProtocolError:
+            return
+        if display.render_type != p.RENDER_SOURCE_NAME:
+            return
+        key = (frame.source.controller + 1, (display.value >> 8) + 1)
+        index = display.value & 0xFF
+        if self._source_name_index.get(key) == index:
+            return
+        self._source_name_index[key] = index
+        await self._notify_state(
+            RNETUpdate(RNETUpdateKind.SOURCE_NAME, key[0], source=key[1])
+        )
 
     @staticmethod
     def _decode_event(frame: p.RNETFrame) -> RNETEvent | None:
@@ -653,7 +702,12 @@ class RussoundRNETClient:
         )
 
     async def _request(
-        self, controller_index: int, path: tuple[int, ...]
+        self,
+        controller_index: int,
+        path: tuple[int, ...],
+        *,
+        timeout: float | None = None,
+        tries: int = 2,
     ) -> p.DataMessage:
         """Send a Request Data message and wait for the controller's reply."""
         target = p.DeviceId(controller_index, 0x00, p.KEYPAD_CONTROLLER)
@@ -663,17 +717,20 @@ class RussoundRNETClient:
         key = (controller_index, path)
         loop = asyncio.get_running_loop()
         async with self._request_lock:
-            for attempt in range(2):
+            for attempt in range(tries):
                 future: asyncio.Future[p.DataMessage] = loop.create_future()
                 self._pending[key] = future
                 try:
                     await self._write(packet)
-                    return await asyncio.wait_for(future, self.request_timeout)
+                    return await asyncio.wait_for(
+                        future, timeout or self.request_timeout
+                    )
                 except TimeoutError:
                     _LOGGER.debug("RNET request %s timed out (try %s)", path, attempt)
                 finally:
                     if self._pending.get(key) is future:
                         del self._pending[key]
+                    self._partial.pop(key, None)
         raise RNETTimeoutError(
             f"No reply from controller {controller_index + 1} for path {path}"
         )
@@ -1188,6 +1245,114 @@ class RussoundRNETClient:
     async def tuner_toggle_local(self, controller: int, source: int = 1) -> None:
         """Switch between local and distant seek sensitivity."""
         await self.tuner_command(controller, TUNER_LOCAL_DISTANT_TOGGLE, source)
+
+    # ------------------------------------------------------------------
+    # Controller configuration
+    # ------------------------------------------------------------------
+
+    async def get_custom_names(self, controller: int) -> list[str]:
+        """Read the controller's ten custom names (System Configuration 4.3.0.n).
+
+        Custom names are what installers use to name sources (e.g.
+        "ChromeCast"). They are cached in ``custom_names``.
+        """
+        c = self._validate_controller(controller)
+        names = []
+        for n in range(p.CUSTOM_NAME_COUNT):
+            message = await self._request(c, (0x04, 0x03, 0x00, n))
+            names.append(p.parse_custom_name(message.data))
+        if self.custom_names.get(controller) != names:
+            self.custom_names[controller] = names
+            await self._notify_state(
+                RNETUpdate(RNETUpdateKind.CUSTOM_NAMES, controller)
+            )
+        return names
+
+    def source_name(self, controller: int, source: int) -> str | None:
+        """Name of a source, once the controller has shown it on a keypad.
+
+        RNET has no documented request for source names, so they are learned
+        from the display updates a controller sends when a zone turns on or
+        changes source. Custom names resolve once :meth:`get_custom_names`
+        has been read for that controller.
+        """
+        index = self._source_name_index.get((controller, source))
+        if index is None:
+            return None
+        if index < len(p.SOURCE_NAMES):
+            return p.SOURCE_NAMES[index]
+        custom = index - p.CUSTOM_NAME_BASE
+        if 0 <= custom < p.CUSTOM_NAME_COUNT:
+            names = self.custom_names.get(controller)
+            if names is not None:
+                return names[custom]
+            return f"Custom Name {custom + 1}"
+        return None
+
+    @property
+    def source_names(self) -> dict[tuple[int, int], str]:
+        """All learned source names, keyed by 1-based (controller, source)."""
+        names = {key: self.source_name(*key) for key in self._source_name_index}
+        return {key: name for key, name in names.items() if name is not None}
+
+    @property
+    def tuners(self) -> list[tuple[int, int]]:
+        """Sources known to be tuners, as 1-based (controller, source).
+
+        A source counts as a tuner once it has broadcast station text, or a
+        keypad has shown it with a "Tuner" or "Satellite" name.
+        """
+        found = {*self.source_text, *self.source_fields}
+        found.update(
+            key
+            for key, index in self._source_name_index.items()
+            if index in TUNER_SOURCE_NAMES
+        )
+        return sorted(found)
+
+    async def discover(
+        self,
+        *,
+        timeout: float = RNET_DISCOVERY_TIMEOUT,
+        max_zones: int = MAX_RNET_ZONES,
+        watch: bool = True,
+    ) -> RNETDiscovery:
+        """Find the controllers and zones that answer, and the known tuners.
+
+        Each controller is probed by reading its zone 1; zones are found by
+        reading each zone of the controllers that answered. Zone states are
+        stored in ``zones``, and with ``watch`` the zones are watched.
+        Tuners are those listed by :attr:`tuners` (seen on the bus so far).
+        A CAM 6.6 has six zones; pass ``max_zones=6`` to skip zones 7 and 8.
+        """
+        if not 1 <= max_zones <= MAX_RNET_ZONES:
+            raise ValueError(f"max_zones must be 1–{MAX_RNET_ZONES}")
+        result = RNETDiscovery()
+        for controller in range(1, MAX_RNET_CONTROLLERS + 1):
+            for zone in range(1, max_zones + 1):
+                try:
+                    message = await self._request(
+                        controller - 1,
+                        (0x02, 0x00, zone - 1, 0x07),
+                        timeout=timeout,
+                        tries=1,
+                    )
+                except RNETTimeoutError:
+                    if zone == 1:
+                        break  # no controller here
+                    continue
+                if zone == 1:
+                    result.controllers.append(controller)
+                key = (controller, zone)
+                result.zones.append(key)
+                info = RNETZoneInfo.from_data(message.data)
+                if self.zones.get(key) != info:
+                    self.zones[key] = info
+                    await self._notify_state(RNETUpdate(RNETUpdateKind.ZONE, *key))
+        if watch:
+            self.watch_zones(result.zones)
+        result.tuners = self.tuners
+        return result
 
     # ------------------------------------------------------------------
     # Validation helpers

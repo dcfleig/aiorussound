@@ -112,6 +112,12 @@ controlled with the `tuner_*` methods, e.g.
 `await client.tuner_tune_frequency(1, "101.7")`. Station text broadcast by
 tuners is kept in `client.source_text[(controller, source)]`.
 
+RNET has no documented way to read a controller's configuration. The client
+reads each controller's ten custom names (`await client.get_custom_names(1)`)
+and learns which name each source uses from the display updates controllers
+send to keypads (`client.source_name(controller, source)`), so a source's
+name is known once a zone has been switched to it.
+
 `examples/rnet_monitor.py HOST PORT` is a read-only monitor for a live system.
 
 ## Acknowledgements

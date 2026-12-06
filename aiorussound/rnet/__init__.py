@@ -3,6 +3,7 @@
 __all__ = [
     "BackgroundColor",
     "PartyMode",
+    "RNETDiscovery",
     "RNETEvent",
     "RNETEventKind",
     "RNETProtocolError",
@@ -20,6 +21,7 @@ from .client import RussoundRNETClient
 from .models import (
     BackgroundColor,
     PartyMode,
+    RNETDiscovery,
     RNETEvent,
     RNETEventKind,
     RNETUpdate,

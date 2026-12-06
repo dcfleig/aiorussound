@@ -4,7 +4,7 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-tuner** (5 of 8).
+This branch: **rnet-config** (6 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
@@ -12,8 +12,8 @@ This branch: **rnet-tuner** (5 of 8).
 | 2 | `rnet-zone-commands` | remaining zone commands, mute |
 | 3 | `rnet-events` | events and live state |
 | 4 | `rnet-display-text` | keypad display text, background color |
-| 5 | `rnet-tuner` (this branch) | internal tuner |
-| 6 | `rnet-config` | read configuration, discovery |
+| 5 | `rnet-tuner` | internal tuner |
+| 6 | `rnet-config` (this branch) | read configuration, discovery |
 | 7 | `rnet-config-write` | write custom names |
 | 8 | `rnet-satellite` | satellite tuners |
 
@@ -25,7 +25,7 @@ This branch: **rnet-tuner** (5 of 8).
 - [x] Data handshake (`02 02`) sent for every controller reply _(rnet-harden)_
 - [x] Replies matched by controller and path, one retry, `RNETTimeoutError` (in `aiorussound.exceptions`) _(rnet-harden)_
 - [x] 100 ms spacing between packets _(rnet-harden)_
-- [ ] Multi-packet replies joined _(rnet-config)_
+- [x] Multi-packet replies joined _(rnet-config)_
 
 ## Zone state and commands (controller 1-6, zone 1-8)
 
@@ -69,8 +69,8 @@ This branch: **rnet-tuner** (5 of 8).
 - [x] `start_polling(interval)` / `stop_polling()` _(rnet-events)_
 - [x] `add_frame_listener(cb)` / `remove_frame_listener(cb)` for raw packets _(rnet-events)_
 - [x] Update `SOURCE_TEXT`: tuner station text changed _(rnet-tuner)_
-- [ ] Update `SOURCE_NAME`: a source's name was learned _(rnet-config)_
-- [ ] Update `CUSTOM_NAMES`: a controller's custom names were read or changed _(rnet-config)_
+- [x] Update `SOURCE_NAME`: a source's name was learned _(rnet-config)_
+- [x] Update `CUSTOM_NAMES`: a controller's custom names were read or changed _(rnet-config)_
 - [x] Update `ZONE_TEXT`: text shown on a zone's keypads changed _(rnet-display-text)_
 - [ ] Events 0x05, 0xD4 and 0xD5 seen on live hardware (taken from the Elve driver)
 - [ ] Automatic reconnect after connection loss (left to the caller)
@@ -100,10 +100,10 @@ This branch: **rnet-tuner** (5 of 8).
 
 ## Controller configuration
 
-- [ ] `get_custom_names(controller)` -> 10 names (path 4.3.0.n), cached in `custom_names` _(rnet-config)_
-- [ ] `source_name(controller, source)` / `source_names`: learned from keypad display updates _(rnet-config)_
-- [ ] `discover()` -> `RNETDiscovery` (controllers and zones that answer, known tuners); watches the zones _(rnet-config)_
-- [ ] `tuners`: sources seen sending station text or named Tuner/Satellite _(rnet-config)_
+- [x] `get_custom_names(controller)` -> 10 names (path 4.3.0.n), cached in `custom_names` _(rnet-config)_
+- [x] `source_name(controller, source)` / `source_names`: learned from keypad display updates _(rnet-config)_
+- [x] `discover()` -> `RNETDiscovery` (controllers and zones that answer, known tuners); watches the zones _(rnet-config)_
+- [x] `tuners`: sources seen sending station text or named Tuner/Satellite _(rnet-config)_
 - [ ] `set_custom_name(controller, number, name, update_keypads=False)` (verified live) _(rnet-config-write)_
 - [ ] `update_keypads=True` verified on hardware
 - [ ] Read a source's name without waiting for a zone to select it (location not found)

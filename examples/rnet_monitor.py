@@ -32,6 +32,18 @@ async def main(args: argparse.Namespace) -> None:
         if update.kind is RNETUpdateKind.CONNECTION:
             print("Connection lost")
             return
+        if update.kind is RNETUpdateKind.CUSTOM_NAMES:
+            print(
+                f"Controller {update.controller} custom names: "
+                f"{client.custom_names[update.controller]}"
+            )
+            return
+        if update.kind is RNETUpdateKind.SOURCE_NAME:
+            print(
+                f"Controller {update.controller} source {update.source} is named "
+                f"{client.source_name(update.controller, update.source)!r}"
+            )
+            return
         if update.kind is RNETUpdateKind.SOURCE_TEXT:
             key = (update.controller, update.source)
             print(
@@ -57,6 +69,8 @@ async def main(args: argparse.Namespace) -> None:
     client.watch_zones(
         (c, z) for c in range(1, args.controllers + 1) for z in range(1, args.zones + 1)
     )
+    for controller in range(1, args.controllers + 1):
+        await client.get_custom_names(controller)
     await client.refresh_all()
     await client.start_polling(30)
     print(f"Listening for {args.seconds} seconds...")
