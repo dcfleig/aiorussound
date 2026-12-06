@@ -19,3 +19,11 @@ class UnsupportedFeatureError(RussoundError):
 
 class UnsupportedRussoundVersionError(RussoundError):
     """The client implements an unsupported version of the Russound RIO API."""
+
+
+class RNETProtocolError(RussoundError, ValueError):
+    """An RNET packet could not be decoded."""
+
+
+class RNETTimeoutError(RussoundError, TimeoutError):
+    """An RNET controller did not answer a request in time."""

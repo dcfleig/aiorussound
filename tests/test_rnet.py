@@ -1,0 +1,342 @@
+"""Tests for the RNET protocol and client.
+
+Packets marked "spec" are copied from Russound's RNET protocol documents.
+Packets marked "captured" were recorded from a pair of linked CAM 6.6
+controllers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+
+import pytest
+import pytest_asyncio
+
+from aiorussound import RussoundError
+from aiorussound.connection import RussoundConnectionHandler
+from aiorussound.rnet import RNETTimeoutError, RussoundRNETClient
+from aiorussound.rnet import protocol as p
+
+
+def h(text: str) -> bytes:
+    return bytes.fromhex(text)
+
+
+ZONE_REPLY_C1 = (
+    "F0 00 00 70 00 00 7F 00 00 04 02 00 00 07 00 00 01 00 0C 00 00 01 0A 12 "
+    "0F 01 0A 00 00 00 00 00 50 F7"
+)
+ZONE_REPLY_C2 = (
+    "F0 00 00 70 01 00 7F 00 00 04 02 00 00 07 00 00 01 00 0C 00 00 00 10 "
+    "0A 0A 00 0A 00 00 00 00 00 48 F7"
+)
+
+
+# --- protocol ---------------------------------------------------------------
+
+
+def test_checksum_spec_example() -> None:
+    # spec 4.3.1
+    """Checksum spec example."""
+    assert p.calculate_checksum(h("F0 00 67 7C F1 0F")) == 0x59
+
+
+def test_unescape_spec_example() -> None:
+    # spec 4.2.1: F1 6A decodes to 0x95
+    """Unescape spec example."""
+    assert p.unescape(h("00 67 7C F1 6A")) == [0x00, 0x67, 0x7C, 0x95]
+    assert p.escape([0x95]) == [0xF1, 0x6A]
+
+
+def test_escape_round_trip() -> None:
+    """Escape round trip."""
+    data = list(range(256))
+    assert p.unescape(p.escape(data)) == data
+
+
+def test_unescape_rejects_dangling_invert() -> None:
+    """Unescape rejects dangling invert."""
+    with pytest.raises(p.RNETProtocolError):
+        p.unescape([0x01, p.INVERT])
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        # spec: zone 1 volume up, zone 2 mute, tuner 1 tune up, event handshake
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 7F 00 00 00 00 00 01 7B F7",
+        "F0 00 00 7F 00 01 70 05 02 02 00 00 F1 40 00 00 00 0D 00 01 3C F7",
+        "F0 00 7D 00 00 00 70 05 02 01 00 02 01 00 2F 00 70 00 00 00 01 1D F7",
+        "F0 00 00 60 00 7D 00 02 06 5E F7",
+        # captured: zone info replies, tuner text, zone power event, keypad ack
+        ZONE_REPLY_C1,
+        ZONE_REPLY_C2,
+        (
+            "F0 7D 00 79 01 7D 00 00 02 01 01 02 01 01 00 00 01 00 11 00 10 00 00 "
+            "20 39 39 2E 31 20 4D 48 7A 20 46 4D 00 00 06 F7"
+        ),
+        "F0 00 00 7D 00 00 7F 05 02 01 00 02 01 00 F1 23 00 01 00 00 00 01 23 F7",
+        "F0 01 00 7F 01 00 01 02 02 7F F7",
+    ],
+)
+def test_decode_reencode(packet: str) -> None:
+    """Decode reencode."""
+    raw = h(packet)
+    frame = p.decode(raw)
+    assert p.encode(frame.target, frame.source, frame.msg_type, frame.body) == raw
+
+
+def test_decode_unescapes_body() -> None:
+    """Decode unescapes body."""
+    frame = p.decode(
+        h("F0 00 00 7D 00 00 7F 05 02 01 00 02 01 00 F1 23 00 01 00 00 00 01 23 F7")
+    )
+    assert frame.target == p.DeviceId(0x00, 0x00, 0x7D)
+    assert frame.source == p.DeviceId(0x00, 0x00, 0x7F)
+    assert frame.body[6] == 0xDC  # zone on/off event, sent as F1 23
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        # bad checksum
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 7F 00 00 00 00 00 01 7C F7",
+        # truncated
+        "F0 00 00 7F F7",
+    ],
+)
+def test_decode_rejects_bad_packets(packet: str) -> None:
+    """Decode rejects bad packets."""
+    with pytest.raises(p.RNETProtocolError):
+        p.decode(h(packet))
+
+
+def test_frame_reader_resyncs_and_splits() -> None:
+    """Frame reader resyncs and splits."""
+    reader = p.FrameReader()
+    a = h("F0 01 00 7F 01 00 01 02 02 7F F7")
+    b = h("F0 00 00 60 00 7D 00 02 06 5E F7")
+    stream = b"\x12\x34" + h("F0 00 01") + a + b
+    out = reader.feed(stream[:7]) + reader.feed(stream[7:])
+    assert out == [a, b]
+
+
+def test_parse_data_message() -> None:
+    """Parse data message."""
+    message = p.parse_data_message(p.decode(h(ZONE_REPLY_C1)).body)
+    assert message.target_path == ()
+    assert message.source_path == (0x02, 0x00, 0x00, 0x07)
+    assert message.data == h("00 01 0A 12 0F 01 0A 00 00 00 00 00")
+
+
+def test_build_ack() -> None:
+    """Build ack."""
+    ack = p.build_ack(p.decode(h(ZONE_REPLY_C2)))
+    assert ack[:9] == h("F0 01 00 7F 00 00 70 02 02")
+    assert p.decode(ack).msg_type == p.MSG_HANDSHAKE
+
+
+# --- client -----------------------------------------------------------------
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.data: list[bytes] = []
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.data.append(bytes(data))
+
+    async def drain(self) -> None:
+        return None
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class FakeHandler(RussoundConnectionHandler):
+    async def connect(self) -> None:
+        self.reader = asyncio.StreamReader()
+        self.writer = FakeWriter()  # type: ignore[assignment]
+
+    @property
+    def sent(self) -> list[bytes]:
+        return self.writer.data  # type: ignore[union-attr]
+
+    def feed(self, packet: str) -> None:
+        assert self.reader is not None
+        self.reader.feed_data(h(packet))
+
+
+async def wait_for_writes(handler: FakeHandler, count: int) -> None:
+    for _ in range(200):
+        if len(handler.sent) >= count:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"expected {count} writes, got {handler.sent}")
+
+
+@pytest_asyncio.fixture
+async def client() -> AsyncIterator[RussoundRNETClient]:
+    handler = FakeHandler()
+    rnet = RussoundRNETClient(handler, request_timeout=0.2, send_interval=0)
+    await rnet.connect(announce=False)
+    yield rnet
+    await rnet.disconnect()
+
+
+def handler_of(client: RussoundRNETClient) -> FakeHandler:
+    handler = client.connection_handler
+    assert isinstance(handler, FakeHandler)
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_connect_announces_device() -> None:
+    """Connect announces device."""
+    handler = FakeHandler()
+    rnet = RussoundRNETClient(handler, send_interval=0)
+    await rnet.connect()
+    # spec section 5 Device Restart event, keypad id 0x70
+    frame = p.decode(handler.sent[0])
+    assert frame.msg_type == p.MSG_EVENT
+    assert frame.body == h("02 02 00 00 55 01 03 00 35 00 01")
+    await rnet.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_get_all_zone_info_acks_and_parses(client: RussoundRNETClient) -> None:
+    """Get all zone info acks and parses."""
+    handler = handler_of(client)
+    task = asyncio.create_task(client.get_all_zone_info(1, 1))
+    await wait_for_writes(handler, 1)
+    # Same request the old Elve driver sent (captured).
+    assert handler.sent[0] == h("F0 00 00 7F 00 00 70 01 04 02 00 00 07 00 00 7C F7")
+    handler.feed(ZONE_REPLY_C1)
+    info = await task
+
+    assert (info.power, info.source, info.volume) == (False, 2, 10)
+    assert (info.bass, info.treble, info.loudness, info.balance) == (8, 5, True, 0)
+    await wait_for_writes(handler, 2)
+    assert handler.sent[1] == p.build_ack(p.decode(h(ZONE_REPLY_C1)))
+
+
+@pytest.mark.asyncio
+async def test_reply_split_across_reads(client: RussoundRNETClient) -> None:
+    """Reply split across reads."""
+    handler = handler_of(client)
+    task = asyncio.create_task(client.get_all_zone_info(1, 1))
+    await wait_for_writes(handler, 1)
+    handler.feed(ZONE_REPLY_C1[:20])
+    await asyncio.sleep(0.01)
+    handler.feed(ZONE_REPLY_C1[20:])
+    assert (await task).volume == 10
+
+
+@pytest.mark.asyncio
+async def test_second_controller_is_addressed(client: RussoundRNETClient) -> None:
+    """Second controller is addressed."""
+    handler = handler_of(client)
+    task = asyncio.create_task(client.get_all_zone_info(2, 1))
+    await wait_for_writes(handler, 1)
+    assert handler.sent[0] == h("F0 01 00 7F 00 00 70 01 04 02 00 00 07 00 00 7D F7")
+    # A reply from controller 1 must not answer a request to controller 2.
+    handler.feed(ZONE_REPLY_C1)
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    handler.feed(ZONE_REPLY_C2)
+    assert (await task).volume == 16
+
+
+@pytest.mark.asyncio
+async def test_corrupt_reply_is_ignored(client: RussoundRNETClient) -> None:
+    """Corrupt reply is ignored."""
+    handler = handler_of(client)
+    task = asyncio.create_task(client.get_all_zone_info(1, 1))
+    await wait_for_writes(handler, 1)
+    handler.feed(ZONE_REPLY_C1[:-5] + "51 F7")  # wrong checksum
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    assert len(handler.sent) == 1  # no ack for a corrupt packet
+    handler.feed(ZONE_REPLY_C1)
+    assert (await task).volume == 10
+
+
+@pytest.mark.asyncio
+async def test_broadcasts_are_not_acknowledged(client: RussoundRNETClient) -> None:
+    """Broadcasts are not acknowledged."""
+    handler = handler_of(client)
+    handler.feed(
+        "F0 7D 00 79 01 7D 00 00 02 01 01 02 01 01 00 00 01 00 11 00 10 00 00 "
+        "20 39 39 2E 31 20 4D 48 7A 20 46 4D 00 00 06 F7"
+    )
+    handler.feed(
+        "F0 00 00 7D 00 00 7F 05 02 01 00 02 01 00 F1 23 00 01 00 00 00 01 23 F7"
+    )
+    await asyncio.sleep(0.02)
+    assert handler.sent == []
+
+
+@pytest.mark.asyncio
+async def test_request_timeout_retries_once(client: RussoundRNETClient) -> None:
+    """Request timeout retries once."""
+    handler = handler_of(client)
+    with pytest.raises(RNETTimeoutError):
+        await client.get_all_zone_info(1, 3)
+    assert len(handler.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_connection_loss_fails_pending(client: RussoundRNETClient) -> None:
+    """Connection loss fails pending."""
+    handler = handler_of(client)
+    task = asyncio.create_task(client.get_all_zone_info(1, 1))
+    await wait_for_writes(handler, 1)
+    assert handler.reader is not None
+    handler.reader.feed_eof()
+    with pytest.raises(RussoundError):
+        await task
+    assert not client.is_connected
+
+
+@pytest.mark.asyncio
+async def test_commands_match_spec(client: RussoundRNETClient) -> None:
+    """Commands match spec."""
+    handler = handler_of(client)
+    await client.toggle_mute(1, 2)
+    await client.set_zone_power(1, 1, True)
+    await client.set_volume(2, 3, 25)
+    await client.select_source(1, 3, 2)
+    # spec 6.2 example: zone 2 mute
+    assert handler.sent[0] == h(
+        "F0 00 00 7F 00 01 70 05 02 02 00 00 F1 40 00 00 00 0D 00 01 3C F7"
+    )
+    # spec 8.1.1 / 8.3.1 / 8.2.1 layouts
+    assert handler.sent[1][:-2] == h(
+        "F0 00 00 7F 00 00 70 05 02 02 00 00 F1 23 00 01 00 00 00 01"
+    )
+    assert handler.sent[2][:-2] == h(
+        "F0 01 00 7F 00 00 70 05 02 02 00 00 F1 21 00 19 00 02 00 01"
+    )
+    assert handler.sent[3][:-2] == h(
+        "F0 00 00 7F 00 02 70 05 02 00 00 00 F1 3E 00 00 00 01 00 01"
+    )
+    for packet in handler.sent:
+        p.decode(packet)  # checksums are valid
+
+
+@pytest.mark.parametrize(("controller", "zone"), [(0, 1), (7, 1), (1, 0), (1, 9)])
+@pytest.mark.asyncio
+async def test_rejects_bad_addresses(
+    client: RussoundRNETClient, controller: int, zone: int
+) -> None:
+    """Rejects bad addresses."""
+    with pytest.raises(ValueError):
+        await client.set_zone_power(controller, zone, True)

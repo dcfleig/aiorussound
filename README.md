@@ -76,6 +76,17 @@ The built-in ethernet port on the Russound device natively support the RIO proto
 
 The RS232 port must be configured to use the RIO protocol instead of the RNET protocol for the library to function properly. This can be configured using the SCS-C5 configuration tool or the controller's Web GUI.
 
+### RNET (CAM 6.6, CAV 6.6, CAA66, CAS44)
+
+RNET controllers only speak RNET over RS-232 (19200 8N1). Connect the serial
+port of one controller directly (`RussoundSerialConnectionHandler`) or through
+a network-to-serial bridge (`RussoundTcpConnectionHandler`). Linked controllers
+share the RNET bus, so one connection reaches all of them; pass the controller
+number (1-6) with each call.
+
+The client decodes `0xF1` escapes, validates checksums and acknowledges every
+controller reply, as the RNET protocol requires.
+
 ## Acknowledgements
 This is the continuation of the `russound_rio` package. This wouldn't be possible without the excellent work from [@wickerwaka](https://github.com/wickerwaka) and [@chphilli](https://github.com/chphilli).
 
