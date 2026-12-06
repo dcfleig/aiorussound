@@ -11,6 +11,7 @@ __all__ = [
     "RNETUpdateKind",
     "RNETZoneInfo",
     "RussoundRNETClient",
+    "TunerBand",
 ]
 
 from aiorussound.exceptions import RNETProtocolError, RNETTimeoutError
@@ -24,4 +25,5 @@ from .models import (
     RNETUpdate,
     RNETUpdateKind,
     RNETZoneInfo,
+    TunerBand,
 )

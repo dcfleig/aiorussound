@@ -49,6 +49,7 @@ from aiorussound.rnet.models import (
     RNETUpdate,
     RNETUpdateKind,
     RNETZoneInfo,
+    TunerBand,
 )
 from aiorussound.util import hex_dump
 
@@ -74,6 +75,43 @@ KEYPAD_VOLUME_DOWN = 0x80
 
 # Remote control key codes (section 6.2).
 REMOTE_MUTE = 0x0D
+
+# Tuner event IDs (RNET Dual Tuner protocol; shared by the CAM6.6T tuner).
+TUNER_DIGITS = {
+    "0": 0x0A,
+    "1": 0x01,
+    "2": 0x02,
+    "3": 0x03,
+    "4": 0x04,
+    "5": 0x05,
+    "6": 0x06,
+    "7": 0x07,
+    "8": 0x08,
+    "9": 0x09,
+}
+TUNER_PRESET_UP = 0x0E
+TUNER_PRESET_DOWN = 0x0F
+TUNER_STEREO_MONO_TOGGLE = 0x13
+TUNER_LOCAL_DISTANT_TOGGLE = 0x14
+TUNER_DIRECT_BANK = 0x15
+TUNER_DIRECT_PRESET = 0x16
+TUNER_DIRECT_TUNE = 0x17
+TUNER_AM_FM_TOGGLE = 0x1A
+TUNER_SEEK = 0x1B
+TUNER_BANK_UP = 0x29
+TUNER_BANK_DOWN = 0x2A
+TUNER_TUNE_UP = 0x2F
+TUNER_TUNE_DOWN = 0x30
+TUNER_STEREO = 0x33
+TUNER_MONO = 0x34
+TUNER_POWER_ON = 0x3A
+TUNER_POWER_OFF = 0x3B
+TUNER_SAVE_PRESET_1 = 0x3C
+TUNER_LOCAL = 0x42
+TUNER_DISTANT = 0x43
+TUNER_SCAN = 0x46
+TUNER_FM = 0x49
+TUNER_AM = 0x4A
 
 # Zone parameter numbers used in Set Data paths (section 8).
 PARAM_BASS = 0x00
@@ -125,6 +163,9 @@ class RussoundRNETClient:
         self.zones: dict[tuple[int, int], RNETZoneInfo] = {}
         # Last text shown on each zone's keypads, keyed like ``zones``.
         self.zone_text: dict[tuple[int, int], str] = {}
+        # Latest text broadcast by tuners, keyed by 1-based (controller, source).
+        self.source_text: dict[tuple[int, int], str] = {}
+        self.source_fields: dict[tuple[int, int], dict[int, str]] = {}
 
         self._watched: set[tuple[int, int]] = set()
         self._state_update_callbacks: list[StateCallback] = []
@@ -253,6 +294,13 @@ class RussoundRNETClient:
                 self._resolve_pending(frame)
             return
 
+        if (
+            frame.target.keypad == p.KEYPAD_SOURCE_BROADCAST
+            and frame.msg_type == p.MSG_SET_DATA
+        ):
+            await self._handle_source_text(frame)
+            return
+
         if frame.msg_type == p.MSG_SET_DATA:
             await self._handle_display_text(frame)
         if frame.msg_type == p.MSG_EVENT:
@@ -286,6 +334,33 @@ class RussoundRNETClient:
             if not future.done():
                 future.set_exception(err)
         self._pending.clear()
+
+    async def _handle_source_text(self, frame: p.RNETFrame) -> None:
+        try:
+            message = p.parse_data_message(frame.body)
+        except p.RNETProtocolError:
+            return
+        parsed = p.parse_source_text(message.data)
+        if parsed is None:
+            return
+        _, source_index, field_id, text = parsed
+        key = (frame.source.controller + 1, source_index + 1)
+        if field_id is None:
+            if self.source_text.get(key) == text:
+                return
+            self.source_text[key] = text
+        else:
+            fields = self.source_fields.setdefault(key, {})
+            if fields.get(field_id) == text:
+                return
+            fields[field_id] = text
+        await self._notify_state(
+            RNETUpdate(RNETUpdateKind.SOURCE_TEXT, key[0], source=key[1])
+        )
+        # Zones on this source show the same text on their keypads.
+        for (controller, zone), info in list(self.zones.items()):
+            if controller == key[0] and info.power and info.source == key[1]:
+                await self._set_zone_text(controller, zone, text)
 
     @staticmethod
     def _decode_event(frame: p.RNETFrame) -> RNETEvent | None:
@@ -969,6 +1044,150 @@ class RussoundRNETClient:
         if self.zone_text.get(key) != text:
             self.zone_text[key] = text
             await self._notify_state(RNETUpdate(RNETUpdateKind.ZONE_TEXT, *key))
+
+    # ------------------------------------------------------------------
+    # Internal tuner (CAM6.6T) and other RNET peripheral tuners
+    # ------------------------------------------------------------------
+
+    async def tuner_command(
+        self, controller: int, event_id: int, source: int = 1
+    ) -> None:
+        """Send a tuner event to the peripheral tuner at ``controller``/``source``.
+
+        A CAM6.6T's internal tuner is always source 1 on that controller.
+        """
+        c = self._validate_controller(controller)
+        if not 1 <= source <= MAX_RNET_SOURCES:
+            raise ValueError(f"Source must be 1–{MAX_RNET_SOURCES}")
+        s = source - 1
+        await self._write(
+            p.encode(
+                p.DeviceId(c, p.ZONE_PERIPHERAL, s),
+                self._sender(),
+                p.MSG_EVENT,
+                [
+                    0x02,
+                    0x01,
+                    0x00,
+                    0x02,
+                    0x01,
+                    0x00,
+                    event_id,
+                    0x00,
+                    p.KEYPAD_THIRD_PARTY,  # where the tuner sends display replies
+                    0x00,
+                    s,
+                    0x00,
+                    0x01,
+                ],
+            )
+        )
+
+    async def tuner_tune_up(self, controller: int, source: int = 1) -> None:
+        """Tune up one step."""
+        await self.tuner_command(controller, TUNER_TUNE_UP, source)
+
+    async def tuner_tune_down(self, controller: int, source: int = 1) -> None:
+        """Tune down one step."""
+        await self.tuner_command(controller, TUNER_TUNE_DOWN, source)
+
+    async def tuner_seek(self, controller: int, source: int = 1) -> None:
+        """Seek to the next station."""
+        await self.tuner_command(controller, TUNER_SEEK, source)
+
+    async def tuner_preset_up(self, controller: int, source: int = 1) -> None:
+        """Next preset in the current bank."""
+        await self.tuner_command(controller, TUNER_PRESET_UP, source)
+
+    async def tuner_preset_down(self, controller: int, source: int = 1) -> None:
+        """Previous preset in the current bank."""
+        await self.tuner_command(controller, TUNER_PRESET_DOWN, source)
+
+    async def tuner_select_preset(
+        self, controller: int, preset: int, source: int = 1
+    ) -> None:
+        """Recall preset 1–6 in the current bank."""
+        if not 1 <= preset <= 6:
+            raise ValueError("Preset must be 1–6")
+        await self.tuner_command(controller, TUNER_DIRECT_PRESET, source)
+        await self.tuner_command(controller, TUNER_DIGITS[str(preset)], source)
+
+    async def tuner_select_bank(
+        self, controller: int, bank: int, source: int = 1
+    ) -> None:
+        """Select preset bank 1–6."""
+        if not 1 <= bank <= 6:
+            raise ValueError("Bank must be 1–6")
+        await self.tuner_command(controller, TUNER_DIRECT_BANK, source)
+        await self.tuner_command(controller, TUNER_DIGITS[str(bank)], source)
+
+    async def tuner_save_preset(
+        self, controller: int, preset: int, source: int = 1
+    ) -> None:
+        """Save the current station as preset 1–6 in the current bank."""
+        if not 1 <= preset <= 6:
+            raise ValueError("Preset must be 1–6")
+        await self.tuner_command(controller, TUNER_SAVE_PRESET_1 + preset - 1, source)
+
+    async def tuner_set_band(
+        self, controller: int, band: TunerBand | str, source: int = 1
+    ) -> None:
+        """Switch to AM or FM."""
+        event = TUNER_AM if TunerBand(band) is TunerBand.AM else TUNER_FM
+        await self.tuner_command(controller, event, source)
+
+    async def tuner_tune_frequency(
+        self, controller: int, frequency: str, source: int = 1
+    ) -> None:
+        """Tune directly, e.g. ``"101.7"`` (FM) or ``"1230"`` (AM).
+
+        The tuner picks AM or FM from the digits entered (up to four).
+        """
+        digits = frequency.replace(".", "").strip()
+        if not digits.isdigit() or not 1 <= len(digits) <= 4:
+            raise ValueError(f"Invalid frequency: {frequency!r}")
+        await self.tuner_command(controller, TUNER_DIRECT_TUNE, source)
+        for digit in digits:
+            await self.tuner_command(controller, TUNER_DIGITS[digit], source)
+
+    async def tuner_toggle_band(self, controller: int, source: int = 1) -> None:
+        """Switch between AM and FM."""
+        await self.tuner_command(controller, TUNER_AM_FM_TOGGLE, source)
+
+    async def tuner_scan(self, controller: int, source: int = 1) -> None:
+        """Scan: stop briefly on each station found, then move on."""
+        await self.tuner_command(controller, TUNER_SCAN, source)
+
+    async def tuner_set_power(
+        self, controller: int, power: bool, source: int = 1
+    ) -> None:
+        """Turn the tuner on or off."""
+        event = TUNER_POWER_ON if power else TUNER_POWER_OFF
+        await self.tuner_command(controller, event, source)
+
+    async def tuner_set_stereo(
+        self, controller: int, stereo: bool, source: int = 1
+    ) -> None:
+        """Receive FM in stereo (True) or mono (False)."""
+        await self.tuner_command(
+            controller, TUNER_STEREO if stereo else TUNER_MONO, source
+        )
+
+    async def tuner_toggle_stereo(self, controller: int, source: int = 1) -> None:
+        """Switch between stereo and mono."""
+        await self.tuner_command(controller, TUNER_STEREO_MONO_TOGGLE, source)
+
+    async def tuner_set_local(
+        self, controller: int, local: bool, source: int = 1
+    ) -> None:
+        """Seek only strong local stations (True) or distant ones too (False)."""
+        await self.tuner_command(
+            controller, TUNER_LOCAL if local else TUNER_DISTANT, source
+        )
+
+    async def tuner_toggle_local(self, controller: int, source: int = 1) -> None:
+        """Switch between local and distant seek sensitivity."""
+        await self.tuner_command(controller, TUNER_LOCAL_DISTANT_TOGGLE, source)
 
     # ------------------------------------------------------------------
     # Validation helpers

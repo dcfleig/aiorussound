@@ -300,6 +300,7 @@ def set_data_body(path: Iterable[int], data: Iterable[int]) -> list[int]:
 
 DISPLAY_TEXT_LENGTH = 12
 DISPLAY_SOURCE_BROADCAST = 0x10
+DISPLAY_MULTI_FIELD = 0x20
 
 
 def display_text_body(text: str, first_byte: int, flash_time: int) -> list[int]:
@@ -328,3 +329,24 @@ def parse_display_text(data: bytes) -> tuple[int, str]:
         raise RNETProtocolError("Display text message too short")
     text = data[3:].split(b"\x00", 1)[0]
     return data[0], text.decode("ascii", errors="replace").strip()
+
+
+def parse_source_text(data: bytes) -> tuple[int, int, int | None, str] | None:
+    """Parse a source broadcast display payload sent by tuners.
+
+    Returns ``(display_type, source_index, field_id, text)`` or ``None`` when
+    the payload is not source text. ``field_id`` is only set for multi-field
+    messages (satellite tuners: channel name, artist, ...).
+    """
+    if len(data) < 3:
+        return None
+    display_type = data[0] & 0xF0
+    source_index = data[0] & 0x0F
+    if display_type == DISPLAY_SOURCE_BROADCAST:
+        field_id = None
+    elif display_type == DISPLAY_MULTI_FIELD:
+        field_id = data[1] & 0x7F
+    else:
+        return None
+    text = data[3:].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+    return display_type, source_index, field_id, text

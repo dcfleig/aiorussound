@@ -24,6 +24,7 @@ from aiorussound.rnet import (
     RNETUpdate,
     RNETUpdateKind,
     RussoundRNETClient,
+    TunerBand,
 )
 from aiorussound.rnet import protocol as p
 from aiorussound.rnet.client import KEYPAD_PLAY
@@ -656,3 +657,104 @@ async def test_display_text_validates(
     """Display text validates."""
     with pytest.raises(ValueError):
         await client.display_text("x", **kwargs)  # type: ignore[arg-type]
+
+
+# --- tuner --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tuner_commands_match_spec(client: RussoundRNETClient) -> None:
+    """Tuner commands match spec."""
+    handler = handler_of(client)
+    await client.tuner_tune_up(1)
+    await client.tuner_seek(1)
+    await client.tuner_select_preset(1, 3)
+    # RNET Dual Tuner protocol examples for tuner 1 (source 1); the CAM6.6T
+    # internal tuner uses the same messages at controller 1, zone 0x7D.
+    assert handler.sent == [
+        h("F0 00 7D 00 00 00 70 05 02 01 00 02 01 00 2F 00 70 00 00 00 01 1D F7"),
+        h("F0 00 7D 00 00 00 70 05 02 01 00 02 01 00 1B 00 70 00 00 00 01 09 F7"),
+        h("F0 00 7D 00 00 00 70 05 02 01 00 02 01 00 16 00 70 00 00 00 01 04 F7"),
+        h("F0 00 7D 00 00 00 70 05 02 01 00 02 01 00 03 00 70 00 00 00 01 71 F7"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tuner_on_other_controller_and_source(client: RussoundRNETClient) -> None:
+    """Tuner on other controller and source."""
+    handler = handler_of(client)
+    await client.tuner_tune_down(2, source=2)
+    frame = p.decode(handler.sent[0])
+    assert frame.target == p.DeviceId(1, 0x7D, 1)
+    assert frame.body[-3] == 1  # source index echoed in the event data
+
+
+@pytest.mark.parametrize(
+    ("call", "events"),
+    [
+        (("tuner_tune_frequency", "101.7"), [0x17, 0x01, 0x0A, 0x01, 0x07]),
+        (("tuner_tune_frequency", "1230"), [0x17, 0x01, 0x02, 0x03, 0x0A]),
+        (("tuner_set_band", TunerBand.AM), [0x4A]),
+        (("tuner_set_band", "fm"), [0x49]),
+        (("tuner_select_bank", 2), [0x15, 0x02]),
+        (("tuner_save_preset", 6), [0x41]),
+        (("tuner_preset_up",), [0x0E]),
+        (("tuner_preset_down",), [0x0F]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tuner_event_ids(
+    client: RussoundRNETClient, call: tuple[object, ...], events: list[int]
+) -> None:
+    """Tuner event ids."""
+    handler = handler_of(client)
+    name, *args = call
+    await getattr(client, str(name))(1, *args)
+    sent = [p.parse_event_message(p.decode(raw).body).event_id for raw in handler.sent]
+    assert sent == events
+
+
+@pytest.mark.parametrize(
+    ("call"),
+    [
+        ("tuner_tune_frequency", "abc"),
+        ("tuner_tune_frequency", "10170"),
+        ("tuner_select_preset", 7),
+        ("tuner_select_bank", 0),
+        ("tuner_set_band", "sw"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tuner_validates(
+    client: RussoundRNETClient, call: tuple[str, object]
+) -> None:
+    """Tuner validates."""
+    with pytest.raises(ValueError):
+        await getattr(client, call[0])(1, call[1])
+    assert handler_of(client).sent == []
+
+
+@pytest.mark.asyncio
+async def test_tuner_text_is_tracked(client: RussoundRNETClient) -> None:
+    """Tuner text is tracked."""
+    handler = handler_of(client)
+    updates: list[RNETUpdate] = []
+    await client.register_state_update_callbacks(collect(updates))
+    station = (
+        "F0 7D 00 79 01 7D 00 00 02 01 01 02 01 01 00 00 01 00 11 00 10 00 00 "
+        "20 39 39 2E 31 20 4D 48 7A 20 46 4D 00 00 06 F7"
+    )
+    handler.feed(station)  # captured: internal tuner on controller 2
+    handler.feed(station)  # repeats don't notify again
+    handler.feed(  # captured: satellite tuner multi-field channel name
+        "F0 7D 00 79 00 7D 02 00 02 01 01 02 01 01 00 00 01 00 0E 00 22 07 1C "
+        "33 34 3A 4C 69 74 68 69 75 6D 00 60 F7"
+    )
+    await asyncio.sleep(0.02)
+    assert client.source_text == {(2, 1): "99.1 MHz FM"}
+    assert client.source_fields == {(1, 3): {7: "34:Lithium"}}
+    assert updates == [
+        RNETUpdate(RNETUpdateKind.SOURCE_TEXT, 2, source=1),
+        RNETUpdate(RNETUpdateKind.SOURCE_TEXT, 1, source=3),
+    ]
+    assert handler.sent == []  # broadcasts are not acknowledged

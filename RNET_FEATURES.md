@@ -4,15 +4,15 @@ What the RNET client (`aiorussound.rnet`) supports. This list is shared by a
 series of stacked branches; items are checked when this branch, or one it is
 built on, provides them. Unchecked items are still to do or not possible.
 
-This branch: **rnet-display-text** (4 of 8).
+This branch: **rnet-tuner** (5 of 8).
 
 | # | Branch | Adds |
 |---|--------|------|
 | 1 | `rnet-harden` | framing, acks, request handling |
 | 2 | `rnet-zone-commands` | remaining zone commands, mute |
 | 3 | `rnet-events` | events and live state |
-| 4 | `rnet-display-text` (this branch) | keypad display text, background color |
-| 5 | `rnet-tuner` | internal tuner |
+| 4 | `rnet-display-text` | keypad display text, background color |
+| 5 | `rnet-tuner` (this branch) | internal tuner |
 | 6 | `rnet-config` | read configuration, discovery |
 | 7 | `rnet-config-write` | write custom names |
 | 8 | `rnet-satellite` | satellite tuners |
@@ -68,7 +68,7 @@ This branch: **rnet-display-text** (4 of 8).
 - [x] Watched zones refresh automatically on bus activity and after our commands _(rnet-events)_
 - [x] `start_polling(interval)` / `stop_polling()` _(rnet-events)_
 - [x] `add_frame_listener(cb)` / `remove_frame_listener(cb)` for raw packets _(rnet-events)_
-- [ ] Update `SOURCE_TEXT`: tuner station text changed _(rnet-tuner)_
+- [x] Update `SOURCE_TEXT`: tuner station text changed _(rnet-tuner)_
 - [ ] Update `SOURCE_NAME`: a source's name was learned _(rnet-config)_
 - [ ] Update `CUSTOM_NAMES`: a controller's custom names were read or changed _(rnet-config)_
 - [x] Update `ZONE_TEXT`: text shown on a zone's keypads changed _(rnet-display-text)_
@@ -82,20 +82,20 @@ This branch: **rnet-display-text** (4 of 8).
 - [x] `display_source_text(source, text, flash_seconds=0)`: keypads of zones on a source _(rnet-display-text)_
 - [x] `set_background_color(controller, zone, BackgroundColor)` / `toggle_background_color` (spec 8.9) _(rnet-display-text)_
 - [x] `zone_text[(controller, zone)]`: last text shown on each zone's keypads (from the bus and our own messages) _(rnet-display-text)_
-- [ ] Tuner station text also updates `zone_text` for zones on that source _(rnet-tuner)_
+- [x] Tuner station text also updates `zone_text` for zones on that source _(rnet-tuner)_
 - [ ] Text to one specific keypad ID
 
 ## Tuner (CAM6.6T internal tuner, source 1)
 
-- [ ] `tuner_command(controller, event_id, source=1)` _(rnet-tuner)_
-- [ ] `tuner_tune_up` / `tuner_tune_down` / `tuner_seek` _(rnet-tuner)_
-- [ ] `tuner_preset_up` / `tuner_preset_down` / `tuner_select_preset` / `tuner_save_preset` _(rnet-tuner)_
-- [ ] `tuner_select_bank` _(rnet-tuner)_
-- [ ] `tuner_set_band(controller, TunerBand)` _(rnet-tuner)_
-- [ ] `tuner_tune_frequency(controller, "101.7")` _(rnet-tuner)_
-- [ ] `source_text[(controller, source)]` / `source_fields` (station text) _(rnet-tuner)_
-- [ ] `tuner_scan`, `tuner_set_power`, `tuner_toggle_band` _(rnet-tuner)_
-- [ ] `tuner_set_stereo` / `tuner_toggle_stereo`, `tuner_set_local` / `tuner_toggle_local` _(rnet-tuner)_
+- [x] `tuner_command(controller, event_id, source=1)` _(rnet-tuner)_
+- [x] `tuner_tune_up` / `tuner_tune_down` / `tuner_seek` _(rnet-tuner)_
+- [x] `tuner_preset_up` / `tuner_preset_down` / `tuner_select_preset` / `tuner_save_preset` _(rnet-tuner)_
+- [x] `tuner_select_bank` _(rnet-tuner)_
+- [x] `tuner_set_band(controller, TunerBand)` _(rnet-tuner)_
+- [x] `tuner_tune_frequency(controller, "101.7")` _(rnet-tuner)_
+- [x] `source_text[(controller, source)]` / `source_fields` (station text) _(rnet-tuner)_
+- [x] `tuner_scan`, `tuner_set_power`, `tuner_toggle_band` _(rnet-tuner)_
+- [x] `tuner_set_stereo` / `tuner_toggle_stereo`, `tuner_set_local` / `tuner_toggle_local` _(rnet-tuner)_
 - [ ] Read current frequency/preset as numbers (only display text is broadcast)
 
 ## Controller configuration

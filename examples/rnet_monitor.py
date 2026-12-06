@@ -4,7 +4,8 @@ Usage:
     python examples/rnet_monitor.py HOST PORT [--controllers 2] [--zones 6]
 
 Reads every zone's state, then prints zone changes and bus events for
---seconds (default 60). Press keypad buttons to see live updates.
+--seconds (default 60). Press keypad buttons or change the tuner station to
+see live updates.
 """
 
 import argparse
@@ -30,6 +31,13 @@ async def main(args: argparse.Namespace) -> None:
     async def on_update(_client: RussoundRNETClient, update: RNETUpdate) -> None:
         if update.kind is RNETUpdateKind.CONNECTION:
             print("Connection lost")
+            return
+        if update.kind is RNETUpdateKind.SOURCE_TEXT:
+            key = (update.controller, update.source)
+            print(
+                f"Controller {update.controller} source {update.source}: "
+                f"{client.source_text.get(key)!r} {client.source_fields.get(key, {})}"
+            )
             return
         info = client.zones[(update.controller, update.zone)]
         print(

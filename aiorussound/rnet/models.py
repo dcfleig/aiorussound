@@ -109,6 +109,7 @@ class RNETUpdateKind(StrEnum):
     """What changed in an :class:`RNETUpdate`."""
 
     ZONE = "zone"
+    SOURCE_TEXT = "source_text"
     CONNECTION = "connection"
     ZONE_TEXT = "zone_text"  # text shown on a zone's keypads changed
 
@@ -118,12 +119,15 @@ class RNETUpdate:
     """A state change notification.
 
     For ``ZONE`` updates ``controller`` and ``zone`` are 1-based and the new
-    state is in ``RussoundRNETClient.zones[(controller, zone)]``.
+    state is in ``RussoundRNETClient.zones[(controller, zone)]``. For
+    ``SOURCE_TEXT`` updates ``controller`` and ``source`` are set and the text
+    is in ``RussoundRNETClient.source_text`` / ``source_fields``.
     """
 
     kind: RNETUpdateKind
     controller: int = 0
     zone: int = 0
+    source: int = 0
 
 
 class RNETEventKind(StrEnum):
@@ -155,3 +159,10 @@ class RNETEvent:
     key: int | None = None
     value: int = 0
     data: int = 0
+
+
+class TunerBand(StrEnum):
+    """AM/FM band."""
+
+    AM = "am"
+    FM = "fm"

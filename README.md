@@ -107,6 +107,11 @@ await client.start_polling(30)  # optional safety net
 print(client.zones[(2, 3)])
 ```
 
+A CAM6.6T's internal AM/FM tuner (always source 1 of that controller) is
+controlled with the `tuner_*` methods, e.g.
+`await client.tuner_tune_frequency(1, "101.7")`. Station text broadcast by
+tuners is kept in `client.source_text[(controller, source)]`.
+
 `examples/rnet_monitor.py HOST PORT` is a read-only monitor for a live system.
 
 ## Acknowledgements
